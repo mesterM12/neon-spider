@@ -90,6 +90,49 @@ model = "claude-sonnet-4-20250514"
     assert_eq!(body["search"]["summarizeResults"], json!(true));
 }
 
+// ── Search screening: flags always run, the phishing list only when loaded ───
+
+#[tokio::test]
+async fn screening_reports_flags_and_whether_a_phishing_list_is_loaded() {
+    let all_flags = json!([
+        "pipe_to_shell",
+        "agent_instruction",
+        "lookalike_host",
+        "download_and_run"
+    ]);
+    // No search backend: the list is never loaded, the heuristics still run.
+    let body = caps(&app_from("")).await;
+    let s = &body["search"]["screening"];
+    assert_eq!(s["flags"], all_flags);
+    assert_eq!(s["blocklistConfigured"], json!(false));
+    assert_eq!(s["blocklistHosts"], json!(0));
+
+    // Search on, default list URL: configured, still empty until loaded.
+    let on = "[search]\nenabled = true\nsearch_backend_url = \"http://127.0.0.1:18080\"\n";
+    let config: AppConfig = toml::from_str(on).unwrap();
+    let state = AppState::new(config).unwrap();
+    let body = caps(&TestServer::new(create_app(state.clone()))).await;
+    assert_eq!(
+        body["search"]["screening"]["blocklistConfigured"],
+        json!(true)
+    );
+    assert_eq!(body["search"]["screening"]["blocklistHosts"], json!(0));
+    *state.blocklist.write().unwrap() = std::sync::Arc::new(crw_search::safety::Blocklist::parse(
+        "evil.test\nbad.test\n",
+    ));
+    let body = caps(&TestServer::new(create_app(state))).await;
+    assert_eq!(body["search"]["screening"]["blocklistHosts"], json!(2));
+
+    // An empty list URL turns the list off.
+    let off = format!("{on}safety_blocklist_url = \"\"\n");
+    let body = caps(&app_from(&off)).await;
+    assert_eq!(
+        body["search"]["screening"]["blocklistConfigured"],
+        json!(false)
+    );
+    assert_eq!(body["search"]["screening"]["flags"], all_flags);
+}
+
 #[tokio::test]
 async fn search_disabled_flag_overrides_configured_url() {
     let body = caps(&app_from(
@@ -443,15 +486,37 @@ fn openapi_provider_lists_match_the_dispatcher() {
             ["schema"]["properties"]["llm"]["properties"]["providers"]["example"]
             .as_array()
             .expect("capabilities llm.providers example is an array");
-    let enumerated =
-        spec["components"]["schemas"]["ScrapeRequest"]["properties"]["llmProvider"]["enum"]
-            .as_array()
-            .expect("ScrapeRequest.llmProvider enum is an array");
-
-    for (label, values) in [
-        ("llm.providers example", example),
-        ("llmProvider enum", enumerated),
+    // Every request body that takes `llmProvider` is validated against the
+    // dispatcher list (`validate_request_llm_fields`), so each one must carry
+    // the same enum. A schema that declares the field as a bare string would
+    // let generated clients send a value the server rejects.
+    let schemas = spec["components"]["schemas"]
+        .as_object()
+        .expect("components.schemas is an object");
+    let mut lists = vec![("llm.providers example".to_string(), example)];
+    for request in [
+        "ScrapeRequest",
+        "SearchRequest",
+        "ExtractRequest",
+        "EnrichRequest",
     ] {
+        let enumerated = schemas[request]["properties"]["llmProvider"]["enum"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{request}.llmProvider must declare the provider enum"));
+        lists.push((format!("{request}.llmProvider enum"), enumerated));
+    }
+    for (name, schema) in schemas {
+        if schema["properties"].get("llmProvider").is_some() {
+            assert!(
+                lists
+                    .iter()
+                    .any(|(label, _)| label.starts_with(&format!("{name}."))),
+                "{name} declares llmProvider but is not checked against the dispatcher"
+            );
+        }
+    }
+
+    for (label, values) in lists {
         let listed: Vec<&str> = values.iter().filter_map(Value::as_str).collect();
         for provider in crw_extract::llm::SUPPORTED_PROVIDERS {
             assert!(

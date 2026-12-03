@@ -44,6 +44,55 @@ fn unknown_provider_error(provider: &str) -> CrwError {
     ))
 }
 
+/// The per-request LLM fields a caller can send on an LLM-touching route
+/// (`llmApiKey`, `llmProvider`, `llmModel`, `baseUrl`), borrowed from whichever
+/// request type carried them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RequestLlmFields<'a> {
+    pub api_key: Option<&'a str>,
+    pub provider: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub base_url: Option<&'a str>,
+}
+
+/// Reject per-request LLM fields the engine cannot honour, before any work.
+///
+/// `llmProvider`, `llmModel` and `baseUrl` are bring-your-own-key overrides:
+/// they are applied only when the request also carries `llmApiKey`
+/// (`build_byok_llm_config`). Without a key the server's own
+/// `[extraction.llm]` provider, model and endpoint serve the call, so an
+/// override sent alone used to be dropped silently and the response looked as
+/// if it had been honoured. That is a 400 now, as is a provider tag the
+/// dispatcher does not route, which would otherwise fail only after the page
+/// was fetched (with a key) or never at all (without one).
+pub fn validate_request_llm_fields(fields: RequestLlmFields<'_>) -> CrwResult<()> {
+    if fields.provider.is_some_and(|p| !is_supported_provider(p)) {
+        return Err(CrwError::InvalidRequest(format!(
+            "`llmProvider` must be one of: {}",
+            SUPPORTED_PROVIDERS.join(", ")
+        )));
+    }
+    if fields.api_key.is_none() {
+        let sent: Vec<&str> = [
+            ("`llmProvider`", fields.provider.is_some()),
+            ("`llmModel`", fields.model.is_some()),
+            ("`baseUrl`", fields.base_url.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, present)| present.then_some(name))
+        .collect();
+        if !sent.is_empty() {
+            let names = sent.join(", ");
+            let verb = if sent.len() == 1 { "applies" } else { "apply" };
+            return Err(CrwError::InvalidRequest(format!(
+                "{names} {verb} only together with `llmApiKey` (bring your own key); without \
+                 it this server uses its own configured LLM. Send `llmApiKey`, or remove {names}."
+            )));
+        }
+    }
+    Ok(())
+}
+
 const ANTHROPIC_DEFAULT_BASE_URL: &str = "https://api.anthropic.com/v1/messages";
 const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1/chat/completions";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -1156,6 +1205,98 @@ mod tests {
                 "azure",
             ]
         );
+    }
+
+    // ── validate_request_llm_fields ───────────────────────────────────────
+
+    fn invalid_request_message(fields: RequestLlmFields<'_>) -> String {
+        match validate_request_llm_fields(fields) {
+            Err(CrwError::InvalidRequest(msg)) => msg,
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn request_without_overrides_is_accepted() {
+        assert!(validate_request_llm_fields(RequestLlmFields::default()).is_ok());
+        let key_only = RequestLlmFields {
+            api_key: Some("sk-byok"),
+            ..Default::default()
+        };
+        assert!(validate_request_llm_fields(key_only).is_ok());
+    }
+
+    #[test]
+    fn byok_request_may_override_provider_model_and_base_url() {
+        for provider in SUPPORTED_PROVIDERS {
+            let fields = RequestLlmFields {
+                api_key: Some("sk-byok"),
+                provider: Some(provider),
+                model: Some("any-model-the-caller-names"),
+                base_url: Some("https://gateway.example/v1"),
+            };
+            assert!(validate_request_llm_fields(fields).is_ok(), "{provider}");
+        }
+        let mixed_case = RequestLlmFields {
+            api_key: Some("sk-byok"),
+            provider: Some("OpenAI"),
+            ..Default::default()
+        };
+        assert!(validate_request_llm_fields(mixed_case).is_ok());
+    }
+
+    #[test]
+    fn override_without_api_key_is_rejected_and_named() {
+        for (fields, named) in [
+            (
+                RequestLlmFields {
+                    model: Some("no-such-model-xyz"),
+                    ..Default::default()
+                },
+                "`llmModel`",
+            ),
+            (
+                RequestLlmFields {
+                    provider: Some("anthropic"),
+                    ..Default::default()
+                },
+                "`llmProvider`",
+            ),
+            (
+                RequestLlmFields {
+                    base_url: Some("https://gateway.example/v1"),
+                    ..Default::default()
+                },
+                "`baseUrl`",
+            ),
+        ] {
+            let msg = invalid_request_message(fields);
+            assert!(msg.contains(named), "{msg}");
+            assert!(msg.contains("`llmApiKey`"), "{msg}");
+        }
+        let both = invalid_request_message(RequestLlmFields {
+            provider: Some("anthropic"),
+            model: Some("no-such-model-xyz"),
+            ..Default::default()
+        });
+        assert!(both.contains("`llmProvider`, `llmModel`"), "{both}");
+    }
+
+    #[test]
+    fn unsupported_provider_is_rejected_with_or_without_api_key() {
+        for api_key in [None, Some("sk-byok")] {
+            for provider in ["bogus", "", " openai", "gemini"] {
+                let msg = invalid_request_message(RequestLlmFields {
+                    api_key,
+                    provider: Some(provider),
+                    ..Default::default()
+                });
+                assert!(msg.contains("`llmProvider` must be one of"), "{msg}");
+                for supported in SUPPORTED_PROVIDERS {
+                    assert!(msg.contains(supported), "{msg}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -104,6 +104,24 @@ pub async fn scrape_url(
     render_js_default: Option<bool>,
     deadline: Deadline,
 ) -> CrwResult<ScrapeData> {
+    // Change tracking diffs the page's markdown, but only a `markdown` format
+    // produced it: `formats: ["changeTracking"]` alone diffed the caller's
+    // snapshot against an empty string and reported every line removed. Widen
+    // the request so the page is fetched, escalated and extracted exactly as
+    // `["markdown", "changeTracking"]` would be (`/v2` does the same in
+    // `v2/formats.rs`), then drop the markdown from the response below, as the
+    // `summary` path does, because the caller did not ask for it.
+    let markdown_internal_only = req.formats.contains(&OutputFormat::ChangeTracking)
+        && !req.formats.contains(&OutputFormat::Markdown);
+    let widened;
+    let req = if markdown_internal_only {
+        let mut r = req.clone();
+        r.formats.push(OutputFormat::Markdown);
+        widened = r;
+        &widened
+    } else {
+        req
+    };
     // Propagate per-request country + the single resolved proxy into the
     // renderer stack via task-locals. `REQUEST_COUNTRY` drives DataImpulse
     // credential country; `REQUEST_PROXY` carries the resolved proxy (BYOP >
@@ -177,6 +195,10 @@ pub async fn scrape_url(
         if let Some(md) = data.markdown.as_deref() {
             data.source_hash = Some(crw_diff::snapshot::hash_markdown(md));
         }
+        // After the fingerprint: `sourceHash` still names what was diffed.
+        if markdown_internal_only {
+            data.markdown = None;
+        }
         data
     })
 }
@@ -186,6 +208,7 @@ pub async fn scrape_url(
 /// template is one 400 on both surfaces rather than one placeholder document
 /// per URL labelled as a block.
 pub fn validate_scrape_template(req: &ScrapeRequest) -> CrwResult<()> {
+    crw_extract::llm::validate_request_llm_fields(scrape_request_llm_fields(req))?;
     let actions = crw_core::actions::parse_actions(req.actions.as_ref(), req.wait_for)?;
     if !actions.is_empty() {
         // Actions run on a live Chrome page; a request that rules one out is
@@ -358,11 +381,11 @@ async fn scrape_url_inner(
     // escalate and requests that cannot therefore keep separate entries. This
     // mirrors `escalation_eligible` below, minus the content type, which is not
     // known until the page is in hand.
-    let may_escalate = effective_render_js != Some(false)
+    let escalation_possible = effective_render_js != Some(false)
         && !needs_temp_fetcher
-        && !renderer.js_renderer_names().is_empty()
-        && req.formats.contains(&OutputFormat::Markdown);
-    let cache_key = cacheable.then(|| {
+        && !renderer.js_renderer_names().is_empty();
+    let may_escalate = escalation_possible && req.formats.contains(&OutputFormat::Markdown);
+    let key_for = |may_escalate: bool| {
         // The resolved proxy reaches this function only through the task-local
         // `scrape_url` scoped it into. Keyed on the server address, never on
         // `raw()`, which carries `user:pass`.
@@ -392,7 +415,15 @@ async fn scrape_url_inner(
             cache_scope: req.cache_scope.as_deref(),
             may_escalate,
         })
-    });
+    };
+    let cache_key = cacheable.then(|| key_for(may_escalate));
+    // The key a request that COULD escalate would have used, for a reader that
+    // cannot only because of its formats (`links`, `html`, `rawHtml`, ...).
+    // Nothing format-dependent reaches the fetch call below, so such an entry
+    // that did not escalate is exactly the fetch this reader would have made,
+    // and a page first scraped for markdown is reused by a links pass, as the
+    // published contract says. One that escalated is refused at lookup.
+    let escalating_key = (cacheable && escalation_possible && !may_escalate).then(|| key_for(true));
     // A tight budget makes the renderer ladder skip tiers without setting any
     // flag on the result, so the budget a fetch ran under travels with it. This
     // is the READER's budget: what this request could have achieved on its own.
@@ -403,6 +434,12 @@ async fn scrape_url_inner(
     let cache_hit = match &cache_key {
         Some(key) => page_cache::lookup(key, cache_max_age, reader_budget_bucket).await,
         None => None,
+    };
+    let cache_hit = match (cache_hit, &escalating_key) {
+        (None, Some(key)) => {
+            page_cache::lookup_unescalated(key, cache_max_age, reader_budget_bucket).await
+        }
+        (hit, _) => hit,
     };
     let from_cache = cache_hit.is_some();
 
@@ -1116,14 +1153,24 @@ async fn scrape_url_inner(
             // serve the wall to everyone and fight the clearance ladder.
             && data.block.is_none()
             && data.http_error().is_none()
-            // Gated on the markdown PRODUCED, not the format requested: an
-            // extract request asks only for `json` yet computes markdown
-            // internally, and that is the path this feature exists for.
-            && data.markdown.as_deref().is_some_and(|md| !md.trim().is_empty())
             // A thin body is treated as an unrendered shell whatever the
             // request asked for: pinning one would serve it to every later
             // reader for the whole window.
-            && fetch_is_not_a_shell
+            && match data.markdown.as_deref() {
+                // Judged on the markdown PRODUCED, not the format requested: an
+                // extract request asks only for `json` yet computes markdown
+                // internally, and that is the path this feature exists for.
+                Some(md) => !md.trim().is_empty() && fetch_is_not_a_shell,
+                // No markdown was computed (`links`, `html`, `rawHtml`,
+                // `plainText`, `images` alone), so there is nothing to measure
+                // it by and the body itself is judged, with the renderer's own
+                // thin-content test. A request that wanted markdown and got
+                // none is not stored.
+                None => {
+                    !extraction_computes_markdown(&req.formats)
+                        && !crw_renderer::detector::looks_like_thin_html(&candidate.html)
+                }
+            }
         });
         // Firecrawl's write switch. Reads stay allowed: the field is about what
         // we keep, not about what we may reuse.
@@ -1136,7 +1183,7 @@ async fn scrape_url_inner(
             // decision with nothing left, and it is that remainder, not the
             // starting budget, that decided which tier produced this page.
             let writer_bucket = page_cache::budget_bucket(deadline.remaining().as_millis() as u64);
-            page_cache::store(key.clone(), candidate, writer_bucket, fetched_at).await;
+            page_cache::store(key.clone(), candidate, writer_bucket, fetched_at, escalated).await;
         }
     }
     // A hit that then escalated returned a body fetched live milliseconds ago,
@@ -2328,6 +2375,27 @@ fn formats_include_summary(formats: &[OutputFormat]) -> bool {
     formats.contains(&OutputFormat::Summary)
 }
 
+/// Whether extraction computes markdown for these formats: asked for directly,
+/// or needed internally by `json` and `summary`. Mirrors the gate in
+/// `crw_extract::extract`.
+fn extraction_computes_markdown(formats: &[OutputFormat]) -> bool {
+    formats.contains(&OutputFormat::Markdown)
+        || formats_include_json(formats)
+        || formats_include_summary(formats)
+}
+
+/// The per-request LLM fields of a scrape, for
+/// [`crw_extract::llm::validate_request_llm_fields`]. Kept next to
+/// [`build_byok_llm_config`], which is what decides when they are honoured.
+fn scrape_request_llm_fields(req: &ScrapeRequest) -> crw_extract::llm::RequestLlmFields<'_> {
+    crw_extract::llm::RequestLlmFields {
+        api_key: req.llm_api_key.as_deref(),
+        provider: req.llm_provider.as_deref(),
+        model: req.llm_model.as_deref(),
+        base_url: req.base_url.as_deref(),
+    }
+}
+
 /// Build an `LlmConfig` from per-request BYOK fields, falling back to the
 /// server-config values for non-credential fields (concurrency, header
 /// guard) so a single request can't escape global limits.
@@ -2342,7 +2410,10 @@ pub fn build_byok_llm_config(
     };
     cfg.api_key = api_key;
     if let Some(p) = &req.llm_provider {
-        cfg.provider = p.clone();
+        // Provider tags are accepted case-insensitively
+        // (`is_supported_provider`); the extraction and judge call sites
+        // match the lowercase tag, so normalise it once here.
+        cfg.provider = p.to_ascii_lowercase();
     }
     if let Some(m) = &req.llm_model {
         cfg.model = m.clone();
@@ -3770,6 +3841,36 @@ mod tests {
         };
         let cfg = build_byok_llm_config(&req, Some(&server)).unwrap();
         assert_eq!(cfg.provider, "openai");
+    }
+
+    #[test]
+    fn byok_config_lowercases_the_provider_tag() {
+        // Accepted case-insensitively upfront, so the structured-extraction
+        // call site (which matches lowercase tags) must see it lowercased.
+        let req = ScrapeRequest {
+            llm_api_key: Some("sk-test".to_string()),
+            llm_provider: Some("Anthropic".to_string()),
+            ..Default::default()
+        };
+        let cfg = build_byok_llm_config(&req, None).unwrap();
+        assert_eq!(cfg.provider, "anthropic");
+    }
+
+    #[test]
+    fn scrape_template_rejects_an_override_without_a_key() {
+        let req = ScrapeRequest {
+            llm_model: Some("no-such-model-xyz".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_scrape_template(&req),
+            Err(crw_core::error::CrwError::InvalidRequest(m)) if m.contains("`llmModel`")
+        ));
+        let byok = ScrapeRequest {
+            llm_api_key: Some("sk-test".to_string()),
+            ..req
+        };
+        assert!(validate_scrape_template(&byok).is_ok());
     }
 
     #[test]

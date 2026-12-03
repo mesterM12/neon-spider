@@ -34,7 +34,12 @@ No request body. No query parameters.
   "search": {
     "supported": true,
     "answer": false,
-    "summarizeResults": false
+    "summarizeResults": false,
+    "screening": {
+      "flags": ["pipe_to_shell", "agent_instruction", "lookalike_host", "download_and_run"],
+      "blocklistConfigured": true,
+      "blocklistHosts": 42
+    }
   },
   "screenshot": {
     "supported": true,
@@ -114,6 +119,9 @@ Bring-your-own-key is always accepted and cannot be turned off. So on a BYOK-onl
 | `supported` | `boolean` | `POST /v1/search` is usable: `[search] enabled` is on and a backend URL is configured. |
 | `answer` | `boolean` | LLM-synthesized answers work **without a caller-supplied key** — that is, `supported` is `true` **and** a server LLM key is configured. When this is `false` but `supported` is `true`, a request carrying `llmApiKey` still gets an answer. |
 | `summarizeResults` | `boolean` | Per-result summaries. Same gate as `answer`. |
+| `screening.flags` | `string[]` | Flags the safety heuristics can raise in `safety.flags` on `/v1/search` rows and in `POST /v1/search/screen` verdicts. They need no data or config and always run. |
+| `screening.blocklistConfigured` | `boolean` | This server loads a known-phishing host list: search is configured and `[search] safety_blocklist_url` is not empty. When `false`, `blocked` is always `false`. |
+| `screening.blocklistHosts` | `number` | Hosts in the list now. `0` while a configured list is still loading or every fetch has failed; until it loads, nothing is blocked. |
 
 :::note
 `search.supported` reflects configuration, not a live health probe. A configured-but-unreachable backend still reports `true`; at request time `/v1/search` returns HTTP 503 with `error_code: "search_disabled"` when search is off, and a `422` when the backend is unreachable.

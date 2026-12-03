@@ -98,6 +98,94 @@ async fn diff_json_mode_per_field() {
     assert!(j["data"]["diff"].get("text").is_none() || j["data"]["diff"]["text"].is_null());
 }
 
+/// The endpoint never calls an LLM (see the route docs): json mode diffs the
+/// caller's pre-extracted `current.json`. Without it there is nothing to diff,
+/// and the engine used to answer `changed` with a `""` path key, a `null`
+/// current side and the SHA-256 of the empty string. That must be a 400.
+#[tokio::test]
+async fn diff_json_mode_without_current_json_is_bad_request() {
+    let server = test_app();
+    let resp = server
+        .post("/v1/change-tracking/diff")
+        .json(&json!({
+            "modes": ["json"],
+            "prompt": "Extract price and stock status",
+            "schema": {"type": "object", "properties": {"price": {"type": "number"}}},
+            "previous": { "json": {"price": 10}, "contentHash": "x" },
+            "current": { "markdown": "# Widget\n\nPrice: $12." }
+        }))
+        .await;
+    resp.assert_status(axum::http::StatusCode::BAD_REQUEST);
+    let j: serde_json::Value = resp.json();
+    assert_eq!(j["success"], false);
+    assert_eq!(j["errorCode"], "invalid_request");
+    assert!(
+        j["error"].as_str().unwrap().contains("current.json"),
+        "error should name the missing field: {j}"
+    );
+}
+
+/// Mixed mode has the same json half, so the same requirement.
+#[tokio::test]
+async fn diff_mixed_mode_without_current_json_is_bad_request() {
+    let server = test_app();
+    let resp = server
+        .post("/v1/change-tracking/diff")
+        .json(&json!({
+            "modes": ["gitDiff", "json"],
+            "previous": {
+                "markdown": "Price: $10",
+                "json": {"price": 10},
+                "contentHash": "x"
+            },
+            "current": { "markdown": "Price: $12" }
+        }))
+        .await;
+    resp.assert_status(axum::http::StatusCode::BAD_REQUEST);
+    let j: serde_json::Value = resp.json();
+    assert_eq!(j["errorCode"], "invalid_request");
+    assert!(j["error"].as_str().unwrap().contains("current.json"));
+}
+
+/// A batch item inherits json mode from the shared `modes`, and is held to the
+/// same requirement.
+#[tokio::test]
+async fn diff_batch_json_item_without_current_json_is_bad_request() {
+    let server = test_app();
+    let resp = server
+        .post("/v1/change-tracking/diff")
+        .json(&json!({
+            "modes": ["json"],
+            "batch": [
+                { "previous": {"json": {"a": 1}, "contentHash": "x"}, "current": {"json": {"a": 1}} },
+                { "previous": {"json": {"a": 1}, "contentHash": "x"}, "current": {"markdown": "a: 2"} }
+            ]
+        }))
+        .await;
+    resp.assert_status(axum::http::StatusCode::BAD_REQUEST);
+    let j: serde_json::Value = resp.json();
+    assert_eq!(j["errorCode"], "invalid_request");
+    assert!(j["error"].as_str().unwrap().contains("current.json"));
+}
+
+/// Binary content is hashed by its extracted text and never json-diffed, so
+/// json mode there needs no `current.json`.
+#[tokio::test]
+async fn diff_json_mode_binary_content_does_not_require_current_json() {
+    let server = test_app();
+    let resp = server
+        .post("/v1/change-tracking/diff")
+        .json(&json!({
+            "modes": ["json"],
+            "contentType": "application/pdf",
+            "current": { "markdown": "pdf text" }
+        }))
+        .await;
+    resp.assert_status_ok();
+    let j: serde_json::Value = resp.json();
+    assert_eq!(j["data"]["firstObservation"], true);
+}
+
 #[tokio::test]
 async fn diff_batch_returns_array_and_applies_shared_modes() {
     let server = test_app();

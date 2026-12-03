@@ -147,6 +147,15 @@ pub(crate) async fn prepare_extract(
                 .into(),
         ));
     }
+    // Provider/model overrides are honoured only with `llmApiKey`; checked here
+    // so the job is refused upfront instead of failing every URL in the worker
+    // (the per-URL template runs the same check in `validate_scrape_template`).
+    crw_extract::llm::validate_request_llm_fields(crw_extract::llm::RequestLlmFields {
+        api_key: req.llm_api_key.as_deref(),
+        provider: req.llm_provider.as_deref(),
+        model: req.llm_model.as_deref(),
+        base_url: None,
+    })?;
 
     // LLM-availability guards, upfront (cheaper than failing in the worker).
     // Mirror /v1/scrape's BYOK-header guard: the worker reaches the LLM directly,
@@ -637,11 +646,26 @@ mod tests {
         let state = state_with_llm();
         let mut req = bare_req(vec![PUBLIC_IP_URL]);
         req.prompt = Some("go".to_string());
+        // Overrides only apply to a BYOK request, so they ride with a key.
+        req.llm_api_key = Some("byok".to_string());
         req.llm_provider = Some("openai".to_string());
         req.llm_model = Some("gpt-4o".to_string());
         let prepared = prepare_extract(&state, req).await.unwrap();
         assert_eq!(prepared.template.llm_provider.as_deref(), Some("openai"));
         assert_eq!(prepared.template.llm_model.as_deref(), Some("gpt-4o"));
+    }
+
+    #[tokio::test]
+    async fn llm_overrides_without_a_key_are_rejected_upfront() {
+        let state = state_with_llm();
+        let mut req = bare_req(vec![PUBLIC_IP_URL]);
+        req.prompt = Some("go".to_string());
+        req.llm_model = Some("gpt-4o".to_string());
+        match prepare_extract(&state, req).await {
+            Err(CrwError::InvalidRequest(m)) => assert!(m.contains("`llmModel`"), "{m}"),
+            Err(e) => panic!("expected InvalidRequest, got {e}"),
+            Ok(_) => panic!("an override without llmApiKey must be rejected"),
+        }
     }
 
     // ── response shapes: camelCase field pinning ────────────────────────────

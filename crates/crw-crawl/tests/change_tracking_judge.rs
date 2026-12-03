@@ -217,6 +217,62 @@ async fn scrape_change_tracking_goal_alone_does_not_trigger_judge() {
     assert!(data.warnings.is_empty(), "warnings: {:?}", data.warnings);
 }
 
+/// `formats: ["changeTracking"]` alone must diff the page's real markdown, not
+/// an empty string. The markdown is produced internally for the diff and, as
+/// with `summary`, left out of the response because it was not requested.
+#[tokio::test]
+async fn scrape_change_tracking_without_markdown_format_diffs_the_page() {
+    let (_page, url) = page_server(
+        "<html><body><h1>Pro plan costs 99 USD</h1><p>Billed yearly.</p></body></html>",
+    )
+    .await;
+
+    // Baseline the way the docs show it: markdown + changeTracking.
+    let mut baseline_req = ct_request(&url, "unused");
+    baseline_req.change_tracking.as_mut().unwrap().previous = None;
+    let baseline = run(&baseline_req, None).await;
+    let snapshot = baseline
+        .change_tracking
+        .expect("baseline change_tracking")
+        .snapshot
+        .expect("baseline snapshot");
+    assert!(snapshot.markdown.is_some());
+
+    // Same page, changeTracking only, previous = the baseline snapshot.
+    let req = ScrapeRequest {
+        url: url.clone(),
+        formats: vec![OutputFormat::ChangeTracking],
+        change_tracking: Some(ChangeTrackingOptions {
+            modes: vec![ChangeTrackingMode::GitDiff],
+            previous: Some(snapshot.clone()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let data = run(&req, None).await;
+
+    let ct = data.change_tracking.expect("change_tracking result");
+    assert_eq!(
+        ct.status,
+        ChangeStatus::Same,
+        "unchanged page reported as changed; diff={:?}",
+        ct.diff
+    );
+    assert_eq!(ct.content_hash, snapshot.content_hash);
+    assert_ne!(
+        ct.content_hash,
+        crw_diff::snapshot::hash_str(""),
+        "diffed against empty content"
+    );
+    assert!(ct.diff.is_none());
+    // Not requested, so not returned; the fingerprint of what was diffed is.
+    assert!(data.markdown.is_none(), "markdown leaked into the response");
+    assert_eq!(
+        data.source_hash.as_deref(),
+        Some(snapshot.content_hash.as_str())
+    );
+}
+
 /// `judgeEnabled` with no LLM configured degrades to a warning, never an error.
 #[tokio::test]
 async fn scrape_change_tracking_judge_skipped_without_llm() {

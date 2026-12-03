@@ -14,8 +14,10 @@ use axum::extract::{Path, Query, State};
 use crw_core::error::CrwError;
 use crw_core::research_types::{
     GithubResponse, PaperMetaResponse, PapersResponse, ReadPaperResponse, ResearchGithubItem,
-    ResearchPassage, SimilarResponse,
+    ResearchPaperResult, ResearchPassage, SimilarResponse,
 };
+use crw_core::types::FilterMode;
+use crw_extract::filter::filter_chunks_scored;
 use crw_search::research::{self, Mode, PaperHit, ResearchKeys, SearchFilters};
 use crw_search::{SearxngClient, SearxngParams};
 use serde::Deserialize;
@@ -190,7 +192,7 @@ pub async fn get_paper(
 }
 
 /// Split an abstract into sentences, score each by query-term overlap, return
-/// the top-k. Legal (abstract is CC0 metadata) and dependency-free.
+/// the top-k that match at least one term. Legal (abstract is CC0 metadata) and dependency-free.
 fn rank_abstract_passages(abstract_: Option<&str>, query: &str, k: usize) -> Vec<ResearchPassage> {
     let Some(text) = abstract_ else {
         return Vec::new();
@@ -219,6 +221,14 @@ fn rank_abstract_passages(abstract_: Option<&str>, query: &str, k: usize) -> Vec
             }
         })
         .collect();
+    // A sentence that shares no term with the query is not a passage about it.
+    // Returning those anyway handed back the first k abstract sentences, in
+    // order, at score 0 — indistinguishable from a ranked answer. An empty
+    // list says "the abstract doesn't mention it" honestly. (A query with no
+    // usable terms keeps the old behaviour: the opening sentences.)
+    if !qterms.is_empty() {
+        scored.retain(|p| p.score > 0.0);
+    }
     scored.sort_by(|a, b| {
         b.score
             .partial_cmp(&a.score)
@@ -252,15 +262,46 @@ pub async fn similar(
         _ => Mode::Similar,
     };
     let kz = keys(&state);
-    let results = research::related(&kz, &id, mode, k).await;
-    let pool_size = results.len();
+    let related = research::related(&kz, &id, mode).await;
+    let (results, pool_size) = rank_by_intent(related.hits, q.intent.as_deref().unwrap_or(""), k);
     Ok(Json(SimilarResponse {
         success: true,
         results,
         pool_size,
-        truncated: pool_size >= k,
-        note: None,
+        truncated: pool_size > k,
+        note: related.note,
     }))
+}
+
+/// Score every candidate against `intent` with BM25 over its title (+ abstract
+/// when known), then rank and cap at `k`. Returns `(top_k, pool_size)` where
+/// `pool_size` counts the whole deduped pool, not just what fits in `k`.
+///
+/// Without this every SS hit kept `score: 0.0` and `intent` was ignored, so the
+/// order was whatever `merge_rank` fell back to. Lexical, not semantic: a
+/// candidate whose title shares no term with `intent` scores 0 and sorts after
+/// those that do, keeping Semantic Scholar's own order among ties.
+fn rank_by_intent(
+    mut hits: Vec<PaperHit>,
+    intent: &str,
+    k: usize,
+) -> (Vec<ResearchPaperResult>, usize) {
+    let docs: Vec<String> = hits
+        .iter()
+        .map(|h| match &h.abstract_ {
+            Some(a) => format!("{} {a}", h.title),
+            None => h.title.clone(),
+        })
+        .collect();
+    for sc in filter_chunks_scored(&docs, intent, &FilterMode::Bm25, docs.len()) {
+        if let Some(h) = hits.get_mut(sc.index) {
+            h.score = sc.score;
+        }
+    }
+    let mut ranked = research::merge_rank(vec![hits], usize::MAX);
+    let pool_size = ranked.len();
+    ranked.truncate(k);
+    (ranked, pool_size)
 }
 
 #[derive(Deserialize)]
@@ -323,4 +364,78 @@ pub async fn github(
         success: true,
         results,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_ABSTRACT: &str = "Recurrent models process one token at a time. Attention can connect distant words in a sentence. We benchmark the Transformer architecture on a small translation corpus. The benchmark records both training time and accuracy.";
+
+    fn hit(arxiv: &str, title: &str) -> PaperHit {
+        PaperHit {
+            work_id: None,
+            arxiv: Some(arxiv.into()),
+            doi: None,
+            title: title.into(),
+            abstract_: None,
+            cited_by: 0,
+            score: 0.0,
+        }
+    }
+
+    #[test]
+    fn passages_rank_by_query_and_skip_sentences_that_do_not_match() {
+        let p = rank_abstract_passages(Some(TEST_ABSTRACT), "Transformer architecture", 2);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].text.contains("the Transformer"));
+        assert!(p[0].score > 0.0);
+
+        let p = rank_abstract_passages(Some(TEST_ABSTRACT), "positional encoding", 2);
+        assert!(p.is_empty(), "{p:?}");
+    }
+
+    #[test]
+    fn passages_without_usable_query_terms_keep_the_opening_sentences() {
+        let p = rank_abstract_passages(Some(TEST_ABSTRACT), "of a", 2);
+        assert_eq!(p.len(), 2);
+        assert!(p[0].text.starts_with("Recurrent models"));
+    }
+
+    #[test]
+    fn similar_pool_is_ranked_against_intent() {
+        // Shaped like the 2005.11401 `similar` pool: on-topic and off-topic
+        // titles mixed, all arriving with score 0.0.
+        let hits = vec![
+            hit(
+                "2601.00001",
+                "HeRE: A Novel Benchmark for Hebrew Relation Extraction",
+            ),
+            hit(
+                "2601.00002",
+                "WASD: Wasserstein-based Knowledge Distillation for Large Language Models",
+            ),
+            hit(
+                "2601.00003",
+                "Retrieval-Augmented Generation for Knowledge-Intensive NLP: a Survey",
+            ),
+            hit("2601.00004", "Retrieval Heads in Long-Context Models"),
+        ];
+        let (out, pool) = rank_by_intent(hits, "retrieval augmented generation", 2);
+        assert_eq!(pool, 4, "pool counts every candidate, not just the top k");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].primary_id, "arxiv:2601.00003");
+        assert_eq!(out[1].primary_id, "arxiv:2601.00004");
+        assert!(out[0].score > out[1].score && out[1].score > 0.0, "{out:?}");
+    }
+
+    #[test]
+    fn similar_ties_keep_upstream_order_and_report_untruncated_pool() {
+        let hits = vec![hit("1.1", "Alpha"), hit("2.2", "Beta"), hit("3.3", "Gamma")];
+        let (out, pool) = rank_by_intent(hits, "unrelated intent", 5);
+        assert_eq!(pool, 3);
+        let ids: Vec<_> = out.iter().map(|r| r.primary_id.as_str()).collect();
+        assert_eq!(ids, vec!["arxiv:1.1", "arxiv:2.2", "arxiv:3.3"]);
+        assert!(out.iter().all(|r| r.score == 0.0));
+    }
 }

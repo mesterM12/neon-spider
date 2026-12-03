@@ -1245,7 +1245,10 @@ fn build_byok_search_llm_config(
     };
     cfg.api_key = api_key;
     if let Some(p) = &req.llm_provider {
-        cfg.provider = p.clone();
+        // Provider tags are accepted case-insensitively
+        // (`is_supported_provider`); the extraction and judge call sites
+        // match the lowercase tag, so normalise it once here.
+        cfg.provider = p.to_ascii_lowercase();
     }
     if let Some(m) = &req.llm_model {
         cfg.model = m.clone();
@@ -1262,6 +1265,14 @@ fn build_byok_search_llm_config(
 }
 
 fn validate_request(req: &SearchRequest, max_limit: u32) -> Result<(), CrwError> {
+    // Same rule as every other LLM-touching route: provider/model/baseUrl are
+    // honoured only with `llmApiKey` (see `build_byok_search_llm_config`).
+    crw_extract::llm::validate_request_llm_fields(crw_extract::llm::RequestLlmFields {
+        api_key: req.llm_api_key.as_deref(),
+        provider: req.llm_provider.as_deref(),
+        model: req.llm_model.as_deref(),
+        base_url: req.base_url.as_deref(),
+    })?;
     let len = req.query.chars().count();
     if len == 0 {
         return Err(CrwError::InvalidRequest("query is required".into()));
@@ -2716,6 +2727,29 @@ mod tests {
         r.llm_provider = Some("openai".into());
         let byok = build_byok_search_llm_config(&r, Some(&server_cfg)).unwrap();
         assert_eq!(byok.provider, "openai");
+    }
+
+    #[test]
+    fn byok_config_lowercases_the_provider_tag() {
+        let mut r = req("hello");
+        r.llm_api_key = Some("key".into());
+        r.llm_provider = Some("OpenAI".into());
+        let byok = build_byok_search_llm_config(&r, None).unwrap();
+        assert_eq!(byok.provider, "openai");
+    }
+
+    #[test]
+    fn validate_request_rejects_llm_overrides_without_a_key() {
+        let mut r = req("hello");
+        r.llm_model = Some("no-such-model-xyz".into());
+        assert!(matches!(
+            validate_request(&r, 20),
+            Err(CrwError::InvalidRequest(m)) if m.contains("`llmModel`")
+        ));
+        r.llm_api_key = Some("key".into());
+        assert!(validate_request(&r, 20).is_ok());
+        r.llm_provider = Some("bogus".into());
+        assert!(validate_request(&r, 20).is_err());
     }
 
     #[test]

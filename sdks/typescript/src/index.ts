@@ -51,6 +51,7 @@ export type {
   LlmCapabilities,
   FormatCapabilities,
   SearchCapabilities,
+  ScreeningCapabilities,
   ScreenshotCapabilities,
   RendererCapabilities,
   ExtractCapabilities,

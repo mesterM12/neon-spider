@@ -237,7 +237,7 @@ fn binary_result(opts: &ChangeTrackingOptions, current_text: &str) -> ChangeTrac
 /// Whether a content type should be treated as diffable text. `None` => assume
 /// text (the common HTML→markdown case). Binary types (PDF, images, octet
 /// stream) are hashed by extracted text only.
-fn is_text(content_type: Option<&str>) -> bool {
+pub fn is_text(content_type: Option<&str>) -> bool {
     let Some(ct) = content_type else {
         return true;
     };

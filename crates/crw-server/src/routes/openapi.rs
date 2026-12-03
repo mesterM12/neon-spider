@@ -41,3 +41,30 @@ fn json_response(body: &'static str) -> Response {
     );
     resp
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `cached` is what tells a caller a replay from a fresh fetch, so the
+    /// contract has to name it, under the key the response really uses.
+    #[test]
+    fn both_specs_declare_the_cached_flag_on_scrape_data() {
+        let data = crw_core::types::ScrapeData {
+            cached: true,
+            ..Default::default()
+        };
+        let serialized = serde_json::to_value(&data).expect("serializes");
+        assert_eq!(serialized["cached"], serde_json::Value::Bool(true));
+
+        for (label, raw) in [("3.1", OPENAPI_3_1), ("3.0", OPENAPI_3_0)] {
+            let spec: serde_json::Value = serde_json::from_str(raw).expect("valid OpenAPI");
+            let field = &spec["components"]["schemas"]["ScrapeResponse"]["properties"]["data"]["properties"]
+                ["cached"];
+            assert_eq!(
+                field["type"], "boolean",
+                "the {label} spec does not declare ScrapeResponse.data.cached"
+            );
+        }
+    }
+}

@@ -133,6 +133,23 @@ fn diff_one(
             .or_else(|| shared_content_type.clone()),
     };
 
+    // json / mixed mode diffs the caller's pre-extracted `current.json`; this
+    // endpoint never extracts it (no LLM, see module docs). Without it the
+    // engine would diff `previous.json` against `null` and answer `changed`
+    // with a `""` path key and the empty-string hash. Binary content is hashed
+    // by text only and never json-diffed, so it is exempt.
+    if opts.modes.contains(&ChangeTrackingMode::Json)
+        && current.json.is_none()
+        && crw_diff::is_text(opts.content_type.as_deref())
+    {
+        return Err(CrwError::InvalidRequest(
+            "json change-tracking mode requires 'current.json': this endpoint never calls \
+             an LLM, so extract the tracked fields first (or use /v1/scrape with the \
+             'changeTracking' format and a 'schema', which extracts them)"
+                .into(),
+        ));
+    }
+
     let markdown = current.markdown.as_deref().unwrap_or("");
     Ok(crw_diff::compute_change_tracking(
         &opts,

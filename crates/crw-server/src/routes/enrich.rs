@@ -307,7 +307,14 @@ fn validate(req: &EnrichRequest) -> Result<(), CrwError> {
                 .into(),
         );
     }
-    Ok(())
+    // Provider/model overrides are honoured only with `llmApiKey` (see
+    // `llm_config` below, which goes through `build_byok_llm_config`).
+    crw_extract::llm::validate_request_llm_fields(crw_extract::llm::RequestLlmFields {
+        api_key: req.llm_api_key.as_deref(),
+        provider: req.llm_provider.as_deref(),
+        model: req.llm_model.as_deref(),
+        base_url: None,
+    })
 }
 
 fn validate_options(name: &str, options: &[String]) -> Result<(), CrwError> {

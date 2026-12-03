@@ -1,239 +1,99 @@
 <p align="center">
-  <img src="docs/logo-animation.gif" alt="fastCRW" width="180" />
+  <img src="docs/neon-spider.svg" width="112" height="112" alt="Neon Spider: a magenta spider on a cyan web">
 </p>
 
-<h1 align="center">fastCRW</h1>
+<h1 align="center">Neon Spider</h1>
 
 <p align="center">
-  Turn URLs into clean <strong>markdown</strong> or structured
-  <strong>JSON</strong> with one engine for search, scrape, map, crawl, and extract.
-</p>
-
-<p align="center">
-  Run it locally as a small Rust binary or use the managed API.
+  <strong>A self-hosted fork of <a href="https://github.com/fastcrw/crw">fastCRW</a> for web scraping, search, and research.</strong>
 </p>
 
 <p align="center">
-  <a href="https://fastcrw.com/register?ref=gh-hero"><strong>Get 1000 free credits →</strong></a> ·
-  <a href="#one-command-install"><strong>Install</strong></a> ·
-  <a href="https://docs.fastcrw.com"><strong>Docs</strong></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0"></a>
+  <a href="https://github.com/fastcrw/crw/tree/v0.50.0"><img src="https://img.shields.io/badge/fastCRW-v0.50.0-0f766e" alt="Based on fastCRW v0.50.0"></a>
+  <a href="https://github.com/mesterM12/crw-remote"><img src="https://img.shields.io/badge/client-crw--remote-8b5cf6" alt="Companion client: crw-remote"></a>
 </p>
 
-<p align="center">
-  <sub>No credit card. Continue with GitHub.</sub>
-</p>
+Neon Spider publishes the server patches used with [`crw-remote`](https://github.com/mesterM12/crw-remote), the companion REST CLI. It starts from fastCRW **v0.50.0** and keeps the upstream `crw` and `crw-server` names and API routes. This is an independently maintained fork, not an official fastCRW distribution. Build the fork from source; upstream packages and Docker images do not contain these patches.
 
-<p align="center">
-  <a href="https://crates.io/crates/crw-server"><img src="https://img.shields.io/crates/v/crw-server.svg" alt="crates.io"></a>
-  <a href="https://pypi.org/project/crw/"><img src="https://img.shields.io/pypi/v/crw.svg?label=pypi" alt="PyPI"></a>
-  <a href="https://www.npmjs.com/package/crw-mcp"><img src="https://img.shields.io/npm/v/crw-mcp.svg?label=npm%20mcp" alt="npm crw-mcp"></a>
-  <a href="https://github.com/fastcrw/crw/actions/workflows/ci.yml"><img src="https://github.com/fastcrw/crw/actions/workflows/ci.yml/badge.svg?branch=main&event=push" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License"></a>
-  <a href="https://github.com/fastcrw/crw/stargazers"><img src="https://img.shields.io/github/stars/fastcrw/crw?style=social" alt="GitHub Stars"></a>
-</p>
+## Contents
 
-## One-command install
-
-```bash
-curl -fsSL https://fastcrw.com/install | sh
-```
-
-Runs local and free, no account needed. To use the Cloud, paste your key into
-the same command and it installs the binary, connects the key, and registers the
-MCP server with the AI coding tools you already have:
-
-```bash
-curl -fsSL https://fastcrw.com/install | CRW_API_KEY=crw_live_... sh
-```
-
-No key yet? `crw setup --browser` signs you in through the browser and saves
-the credential for you.
-
-```bash
-crw search "rust tutorials"
-```
-
-Claude Code, Cursor, Codex, Gemini CLI, OpenCode and Windsurf are picked up
-automatically when they are already set up; nothing else is touched, and your
-key stays in `~/.config/crw/config.toml` rather than being copied into each
-tool. Add `CRW_NO_AGENTS=1` to skip that step, or run `crw setup` on its own to
-choose interactively.
-
-**1000 free credits, no credit card.** Managed proxies, JS rendering and search,
-with nothing to run or keep up to date.
-[Get my free key →](https://fastcrw.com/register?ref=gh-quickstart)
-
-macOS and Linux, Intel and ARM.
-[More install options →](https://docs.fastcrw.com/installation/)
+- [What it does](#what-it-does)
+- [What this fork changes](#what-this-fork-changes)
+- [Quickstart](#quickstart)
+- [Connect with crw-remote](#connect-with-crw-remote)
+- [Development](#development)
+- [Upstream and license](#upstream-and-license)
 
 ## What it does
 
-| Operation | Outcome |
-|---|---|
-| **Scrape** | One URL to markdown, HTML, links, screenshots, or schema JSON |
-| **Crawl** | Follow a bounded site crawl and collect its pages |
-| **Map** | Discover URLs without scraping every page |
-| **Search** | Search the web and optionally scrape selected results |
-| **Extract** | Produce structured fields from one or many URLs |
+| Task | Server capability |
+| --- | --- |
+| Read a webpage | Fetch content as Markdown, HTML, plain text, links, or structured data; render JavaScript and capture screenshots when browser services are configured |
+| Collect multiple pages | Discover URLs with `map`, follow links with bounded `crawl` jobs, or submit known URLs as a batch |
+| Research a topic | Search the web; optionally summarize and cite fetched sources; find papers, related work, citations, and GitHub repositories |
+| Extract and compare | Parse PDFs, extract schema-based fields, enrich records, or compare content snapshots |
+| Inspect results | Query job status, paginate results, inspect per-URL errors, and ask the server which capabilities are enabled |
 
-[See the full API →](https://docs.fastcrw.com/#rest-api)
+## What this fork changes
 
-## Why fastCRW
+**Modification notice (2026-12-02):** Neon Spider modifies fastCRW v0.50.0 in the areas below. The public fork includes the same runtime changes as the deployed patch set. A few offline fixtures use synthetic text and reserved addresses for publication (2026-12-03).
 
-On Firecrawl's own public 1,000-URL dataset, fastCRW recovered more truth than
-Crawl4AI and Firecrawl, matched the fastest median latency, and idled at
-**~14 MB RAM**.
+| Area | Difference from fastCRW v0.50.0 |
+| --- | --- |
+| Change tracking | Compute the Markdown diff even when Markdown isn't requested in the response, and reject missing `current.json` for standalone JSON diffs of text |
+| Scrape cache | Reuse cached page fetches across output formats without letting rendered content replace a non-rendered result |
+| Paper research | Improve paper ID normalization and related-paper, reference, and citing-paper lookup; return candidate-pool and truncation information |
+| Search safety | Expand defensive screening of strings in search results, including text addressed to agents |
+| API contracts | Document search synthesis and LLM controls in OpenAPI, align the capability response, and reject unsupported LLM overrides rather than silently ignoring them |
 
-<p align="center">
-  <a href="BENCHMARKS.md">
-    <img src=".github/benchmarks/bench-radar.svg" alt="fastCRW compared with Crawl4AI and Firecrawl on truth-recall, unique recoveries, median latency, download size, and recall depth" width="100%">
-  </a>
-</p>
+These patches do not guarantee consistent browser latency on every site. Page waits and browser actions run within the server-side scrape deadline; `crw-remote --timeout` limits the client HTTP request separately. Job cancellation is asynchronous for extraction: read the terminal job status before treating it as cancelled. Paper passage lookup is for abstracts, not full texts.
 
-<p align="center"><sub><a href="BENCHMARKS.md">Methodology, full numbers, and how to reproduce it</a></sub></p>
+## Quickstart
 
-On a different benchmark entirely, answer accuracy rather than scrape recall,
-fastCRW answers **90.0%** of the 600 AA-Omniscience questions correctly. Every
-product listed on the Artificial Analysis Search Index sits below it.
+Build and run the fork locally with Docker, publishing the service on loopback only:
 
-<p align="center">
-  <a href="https://fastcrw.com/benchmarks/aa-omniscience">
-    <img src=".github/benchmarks/bench-omniscience.svg" alt="AA-Omniscience answer accuracy. fastCRW 90.0 percent, ahead of every product on the Artificial Analysis Search Index: Firecrawl 73, Exa 70, You.com 69, Parallel 68, Tavily 64, and 38 with no search at all." width="100%">
-  </a>
-</p>
-
-<p align="center"><sub><a href="https://fastcrw.com/benchmarks/aa-omniscience">The full 14-product comparison, the control run, and how to reproduce it</a></sub></p>
-
-## Choose how you use it
-
-### CLI
-
-```bash
-crw https://example.com            # scrape, works right after install
-crw search "rust async runtime"    # search, after `crw setup`
+```sh
+git clone https://github.com/mesterM12/neon-spider.git
+cd neon-spider
+docker build -t neon-spider:local .
+docker run --rm -p 127.0.0.1:3000:3000 neon-spider:local
 ```
 
-### Python SDK
+In another terminal, check readiness and scrape a page:
 
-Using Cloud? [Get an API key](https://fastcrw.com/register?ref=gh-sdk), then export it once:
-
-```bash
-export CRW_API_KEY="crw_live_..."
-pip install crw
+```sh
+curl --fail-with-body http://127.0.0.1:3000/ready
+curl --fail-with-body http://127.0.0.1:3000/v1/scrape \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"https://example.com","formats":["markdown"]}'
 ```
 
-```python
-from crw import CrwClient
+This runs the API image by itself. Search, browser rendering, and LLM-based features need their respective backend services and configuration. See the upstream [self-hosting guide](https://github.com/fastcrw/crw/blob/v0.50.0/docs/docs/self-hosting.md) and the checked-in [example configuration](config.default.toml). Before exposing an instance outside loopback, configure authentication, TLS, and usage limits. Keep bearer keys and provider credentials outside version control.
 
-client = CrwClient()
-page = client.scrape("https://example.com", formats=["markdown"])
+## Connect with crw-remote
 
-print(page["markdown"])
+Install [`crw-remote`](https://github.com/mesterM12/crw-remote#install) and set `CRW_API_URL` to your server. `CRW_API_KEY` is needed if you configured server authentication; set it using your local secret store or the CLI's [private TOML config file](https://github.com/mesterM12/crw-remote#connect-to-fastcrw). The local unauthenticated quickstart uses:
+
+```sh
+export CRW_API_URL=http://127.0.0.1:3000
+crw-remote capabilities
+crw-remote scrape https://example.com --text data.markdown
 ```
 
-<details>
-<summary><strong>Node.js</strong></summary>
+Use `capabilities` to check what the configured instance can actually do. The CLI calls the REST API directly; it does not run the scraper or browsers locally.
 
-```bash
-npm install crw-sdk
+## Development
+
+The upstream Dockerfile uses Rust 1.100. Use a current compatible Rust toolchain and keep `Cargo.lock` in sync with the sources. The fork retains the upstream workspace and regression tests:
+
+```sh
+cargo fmt --all -- --check
+cargo test --locked -p crw-crawl -p crw-diff -p crw-search -p crw-server
 ```
 
-```javascript
-import { CrwClient } from "crw-sdk";
+Tests use fixtures or local mock services unless they explicitly require an external dependency. For bugs specific to this fork, include the fork commit, request shape, expected and actual result, and whether the same request fails on upstream v0.50.0. Redact credentials and private infrastructure details.
 
-const client = new CrwClient();
+## Upstream and license
 
-const page = await client.scrape("https://example.com", {
-  formats: ["markdown"],
-});
-
-console.log(page.markdown);
-```
-
-</details>
-
-[Local mode and more SDK examples →](https://docs.fastcrw.com/sdk-examples/) ·
-[REST API →](https://docs.fastcrw.com/#rest-api)
-
-### MCP for AI agents
-
-```bash
-npx -y crw-mcp@latest install
-```
-
-Installs the CRW skill and MCP server in your detected AI tools. `crw setup` can
-also do this step, so either path is enough.
-[Manual setup →](https://docs.fastcrw.com/mcp-clients/)
-
-## Choose where it runs
-
-| | Managed API | Local / self-hosted |
-|---|---|---|
-| Best for | Zero infrastructure and managed scaling | Data control, private networks, or custom infrastructure |
-| Start | [Create an API key](https://fastcrw.com/register?ref=gh-table), then `crw setup` | Install and run `crw <URL>` |
-| Operations | Managed proxies, billing, and hosted capabilities | You choose renderers, search, auth, proxies, and capacity |
-
-Capabilities and response shapes can differ by deployment:
-[`/v1/capabilities`](https://docs.fastcrw.com/capabilities/) · [response shapes](https://docs.fastcrw.com/response-shapes/)
-
-[Self-hosting guide →](https://docs.fastcrw.com/self-hosting/)
-
-## Learn more
-
-- [Quickstart](https://docs.fastcrw.com/quick-start/)
-- [API reference](https://docs.fastcrw.com/#rest-api)
-- [Benchmarks](BENCHMARKS.md)
-- [Firecrawl migration](https://docs.fastcrw.com/migrate-from-firecrawl/)
-- [Self-hosting](https://docs.fastcrw.com/self-hosting/)
-
-## Contributing
-
-The workspace requires Rust 1.85 or newer:
-
-```bash
-git clone https://github.com/fastcrw/crw
-cd crw
-make check-fast
-```
-
-[Read the contributor guide →](CONTRIBUTING.md)
-
-### Contributors
-
-crw is better because of these people. Thank you, all of you:
-
-<!-- contributors:start -->
-<p align="center">
-  <a href="https://github.com/us" title="us"><img src="https://github.com/us.png?size=96" width="48" height="48" alt="us"/></a>
-  <a href="https://github.com/swackhamer" title="swackhamer"><img src="https://github.com/swackhamer.png?size=96" width="48" height="48" alt="swackhamer"/></a>
-  <a href="https://github.com/behramcelen" title="behramcelen"><img src="https://github.com/behramcelen.png?size=96" width="48" height="48" alt="behramcelen"/></a>
-  <a href="https://github.com/paoloantinori" title="paoloantinori"><img src="https://github.com/paoloantinori.png?size=96" width="48" height="48" alt="paoloantinori"/></a>
-  <a href="https://github.com/Bewinxed" title="Bewinxed"><img src="https://github.com/Bewinxed.png?size=96" width="48" height="48" alt="Bewinxed"/></a>
-  <a href="https://github.com/WhiteNoise0000" title="WhiteNoise0000"><img src="https://github.com/WhiteNoise0000.png?size=96" width="48" height="48" alt="WhiteNoise0000"/></a>
-  <a href="https://github.com/rqi14" title="rqi14"><img src="https://github.com/rqi14.png?size=96" width="48" height="48" alt="rqi14"/></a>
-  <a href="https://github.com/gjija" title="gjija"><img src="https://github.com/gjija.png?size=96" width="48" height="48" alt="gjija"/></a>
-  <a href="https://github.com/AsheTheWings" title="AsheTheWings"><img src="https://github.com/AsheTheWings.png?size=96" width="48" height="48" alt="AsheTheWings"/></a>
-  <a href="https://github.com/adambenhassen" title="adambenhassen"><img src="https://github.com/adambenhassen.png?size=96" width="48" height="48" alt="adambenhassen"/></a>
-  <a href="https://github.com/atirna" title="atirna"><img src="https://github.com/atirna.png?size=96" width="48" height="48" alt="atirna"/></a>
-  <a href="https://github.com/cdebled" title="cdebled"><img src="https://github.com/cdebled.png?size=96" width="48" height="48" alt="cdebled"/></a>
-  <a href="https://github.com/jayhemnani9910" title="jayhemnani9910"><img src="https://github.com/jayhemnani9910.png?size=96" width="48" height="48" alt="jayhemnani9910"/></a>
-  <a href="https://github.com/VIVAAN-DHAWAN" title="VIVAAN-DHAWAN"><img src="https://github.com/VIVAAN-DHAWAN.png?size=96" width="48" height="48" alt="VIVAAN-DHAWAN"/></a>
-  <a href="https://github.com/alkaz-nodemaven" title="alkaz-nodemaven"><img src="https://github.com/alkaz-nodemaven.png?size=96" width="48" height="48" alt="alkaz-nodemaven"/></a>
-  <a href="https://github.com/mj520" title="mj520"><img src="https://github.com/mj520.png?size=96" width="48" height="48" alt="mj520"/></a>
-</p>
-<!-- contributors:end -->
-
-Engine and MCP server: [AGPL-3.0](LICENSE). Python and TypeScript SDKs: MIT.
-Embedding license: hello@fastcrw.com.
-
-## Star History
-
-<a href="https://www.star-history.com/?repos=us%2Fcrw&type=date&legend=top-left">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=us/crw&type=date&theme=dark&legend=top-left&sealed_token=Pe6pRWL7lqTM-St9eo-Cmpk5kYNyuyun0krw9eVZQFIrm3g_R2h46IW6wfNalPXquMsWSNCgKqiar1YVo9MGy2IZmN5Lz6rjZcjBCw6bCcRHORKORFRi9A" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=us/crw&type=date&legend=top-left&sealed_token=Pe6pRWL7lqTM-St9eo-Cmpk5kYNyuyun0krw9eVZQFIrm3g_R2h46IW6wfNalPXquMsWSNCgKqiar1YVo9MGy2IZmN5Lz6rjZcjBCw6bCcRHORKORFRi9A" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=us/crw&type=date&legend=top-left&sealed_token=Pe6pRWL7lqTM-St9eo-Cmpk5kYNyuyun0krw9eVZQFIrm3g_R2h46IW6wfNalPXquMsWSNCgKqiar1YVo9MGy2IZmN5Lz6rjZcjBCw6bCcRHORKORFRi9A" />
- </picture>
-</a>
-
-<sub>Please respect website policies. Crawl and map follow `robots.txt` by default.</sub>
+Forked from [fastcrw/crw](https://github.com/fastcrw/crw) at [`v0.50.0`](https://github.com/fastcrw/crw/tree/v0.50.0). Upstream authorship and notices are preserved. The source is licensed under [GNU AGPL v3.0](LICENSE); the separate `crw-remote` CLI is MIT-licensed. This repository contains the corresponding patched source, not deployment credentials, infrastructure config, or operational logs.

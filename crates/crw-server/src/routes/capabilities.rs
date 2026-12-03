@@ -180,6 +180,24 @@ pub struct SearchCapabilities {
     pub answer: bool,
     /// Same gate as `answer`.
     pub summarize_results: bool,
+    /// The safety checks behind `safety.flags` on `/v1/search` rows and
+    /// `POST /v1/search/screen` verdicts.
+    pub screening: ScreeningCapabilities,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreeningCapabilities {
+    /// Flags the heuristics can raise. They need no data or config and
+    /// always run, so this is every flag `crw_search::safety` defines.
+    pub flags: Vec<&'static str>,
+    /// This server loads a known-phishing host list: search is configured and
+    /// `search.safety_blocklist_url` is not empty. When `false`, `blocked` is
+    /// always `false`.
+    pub blocklist_configured: bool,
+    /// Hosts in the list now. `0` while a configured list is still loading or
+    /// every fetch has failed: until it loads, nothing is `blocked`.
+    pub blocklist_hosts: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -305,6 +323,11 @@ pub async fn capabilities(State(state): State<AppState>) -> Json<Capabilities> {
             supported: search_supported,
             answer: search_llm_ready,
             summarize_results: search_llm_ready,
+            screening: ScreeningCapabilities {
+                flags: crw_search::safety::ALL_FLAGS.to_vec(),
+                blocklist_configured: state.blocklist_url().is_some(),
+                blocklist_hosts: crw_search::safety::current(&state.blocklist).len(),
+            },
         },
         screenshot: ScreenshotCapabilities {
             supported: screenshot_supported,

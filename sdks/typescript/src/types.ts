@@ -432,10 +432,18 @@ export interface FormatCapabilities {
   changeTrackingModesLlmRequired: string[];
 }
 
+export interface ScreeningCapabilities {
+  flags: string[];
+  blocklistConfigured: boolean;
+  blocklistHosts: number;
+}
+
 export interface SearchCapabilities {
   supported: boolean;
   answer: boolean;
   summarizeResults: boolean;
+  /** Absent on servers older than the field. */
+  screening?: ScreeningCapabilities;
 }
 
 export interface ScreenshotCapabilities {

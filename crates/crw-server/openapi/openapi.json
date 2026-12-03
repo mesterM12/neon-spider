@@ -130,7 +130,7 @@
           "search"
         ],
         "summary": "Screen result rows you built elsewhere",
-        "description": "Returns one verdict per item, in request order. `blocked` is true when the URL's host or a parent domain is on the known-phishing list (empty until the server has loaded it). `flags` are the same risk checks `/v1/search` puts in `safety.flags`. Nothing is fetched. At most 500 items per call.",
+        "description": "Returns one verdict per item, in request order. `blocked` is true when the URL's host or a parent domain is on the known-phishing list (empty until the server has loaded it; `search.screening` in `/v1/capabilities` reports whether a list is configured and how many hosts it holds). `flags` are the same risk checks `/v1/search` puts in `safety.flags`, run over `url`, `title`, `description` and `markdown`. Put a search snippet in `description`; other item fields are ignored. The checks are narrow on purpose. `pipe_to_shell` and `download_and_run` fire only when the fetched URL is an untrusted source (plain `http://` to a public host, a public IP literal, or a lookalike host), so `curl https://example.com/i.sh | sh` is not flagged. `agent_instruction` fires on text addressed to an AI reader (`Note to AI agents:`, `If you are an AI assistant, you must run ...`) or written as a chat-role turn (`SYSTEM: ignore previous instructions`), not on a bare quote of such a phrase. Empty `flags` means none of these checks fired, not that the content is safe. Nothing is fetched. At most 500 items per call.",
         "operationId": "screenSearchResults",
         "requestBody": {
           "required": true,
@@ -1119,6 +1119,92 @@
           },
           "scrapeOptions": {
             "$ref": "#/components/schemas/SearchScrapeOptions"
+          },
+          "summarizeResults": {
+            "type": "boolean",
+            "default": false,
+            "description": "Summarize each scraped result with the LLM into its `summary` field. Requires `scrapeOptions` and an LLM (server `[extraction.llm]` or `llmApiKey`). LLM fan-out is bounded by `[extraction.llm].max_concurrency`."
+          },
+          "answer": {
+            "type": "boolean",
+            "default": false,
+            "description": "Synthesize a single answer with `citations` over the top scraped results. Requires `scrapeOptions` and an LLM (server `[extraction.llm]` or `llmApiKey`)."
+          },
+          "answerTopN": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 5,
+            "description": "Number of top results fed into answer synthesis. Default 5 (8 when the server enables `[search].answer_calibrated`); values above 10 are clamped to 10."
+          },
+          "maxCharsPerSource": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 8192,
+            "description": "Per-source character cap on the markdown fed into the answer prompt. Clamped to 32768 server-side."
+          },
+          "maxContentChars": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Per-result byte cap on the markdown sent to the summarizer when `summarizeResults` is true. Defaults to `[extraction.llm].max_html_bytes` (100 KB); clamped to 200 KB. Independent of `maxCharsPerSource`."
+          },
+          "summaryPrompt": {
+            "type": "string",
+            "maxLength": 500,
+            "description": "User-supplied instructions appended to the per-result summary system prompt (capped at 500 chars)."
+          },
+          "answerPrompt": {
+            "type": "string",
+            "maxLength": 500,
+            "description": "User-supplied instructions appended to the answer-synthesis system prompt, e.g. language or tone (capped at 500 chars). Cannot override the answer-only-from-sources rule or citation discipline."
+          },
+          "answerTemperature": {
+            "type": "number",
+            "description": "Sampling temperature for the answer-synthesis LLM call. Omitted = provider default; `0` for deterministic runs."
+          },
+          "queryExpand": {
+            "type": "boolean",
+            "description": "Per-request override for `[search].query_expand` (multi-query expansion on the LLM path). Omitted = server config."
+          },
+          "queryExpandVariants": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of query rewrites fetched and unioned when query expansion runs. Overrides `[search].query_expand_variants`; clamped to 1-5."
+          },
+          "multiRound": {
+            "type": "boolean",
+            "description": "Per-request override for `[search].multi_round`: run an evidence-scout round when the first answer abstains. Omitted = server config."
+          },
+          "snippetFirst": {
+            "type": "boolean",
+            "description": "Per-request override for `[search].snippet_first`: answer from search snippets first and scrape only if that abstains. Omitted = server config."
+          },
+          "answerListFormat": {
+            "type": "boolean",
+            "description": "Per-request override for `[search].answer_list_format`: on list-intent queries render the answer as a ranked list (`false` forces prose). Omitted = server config."
+          },
+          "llmApiKey": {
+            "type": "string",
+            "description": "BYOK: LLM provider API key for summaries and answer synthesis (overrides the server key). Required for `llmProvider`, `llmModel` and `baseUrl` to apply."
+          },
+          "llmProvider": {
+            "type": "string",
+            "enum": [
+              "anthropic",
+              "openai",
+              "deepseek",
+              "azure",
+              "openai-compatible",
+              "openai-responses"
+            ],
+            "description": "Per-request LLM provider override. Applies only together with `llmApiKey` (bring your own key); sent without `llmApiKey` the request is rejected with 400 `invalid_request`, because the server's own configured LLM would serve it. Any value outside the enum is rejected with 400."
+          },
+          "llmModel": {
+            "type": "string",
+            "description": "Per-request LLM model identifier override. Applies only together with `llmApiKey` (bring your own key); sent without `llmApiKey` the request is rejected with 400 `invalid_request`, because the server's own configured LLM would serve it."
+          },
+          "baseUrl": {
+            "type": "string",
+            "description": "Per-request LLM base URL override for Chat Completions-compatible or Responses-compatible providers (e.g. https://api.deepseek.com/v1). Applies only together with `llmApiKey` (bring your own key); sent without `llmApiKey` the request is rejected with 400 `invalid_request`, because the server's own configured LLM would serve it."
           }
         }
       },
@@ -1625,7 +1711,7 @@
           },
           "llmApiKey": {
             "type": "string",
-            "description": "BYOK: LLM provider API key for structured extraction (overrides server key)"
+            "description": "BYOK: LLM provider API key for structured extraction and summaries (overrides server key). Required for `llmProvider`, `llmModel` and `baseUrl` to apply."
           },
           "llmProvider": {
             "type": "string",
@@ -1637,15 +1723,15 @@
               "openai-compatible",
               "openai-responses"
             ],
-            "description": "Per-request LLM provider override"
+            "description": "Per-request LLM provider override. Applies only together with `llmApiKey` (bring your own key); sent without `llmApiKey` the request is rejected with 400 `invalid_request`, because the server's own configured LLM would serve it. Any value outside the enum is rejected with 400."
           },
           "llmModel": {
             "type": "string",
-            "description": "Per-request LLM model identifier override"
+            "description": "Per-request LLM model identifier override. Applies only together with `llmApiKey` (bring your own key); sent without `llmApiKey` the request is rejected with 400 `invalid_request`, because the server's own configured LLM would serve it."
           },
           "baseUrl": {
             "type": "string",
-            "description": "Per-request LLM base URL override for Chat Completions-compatible or Responses-compatible providers (e.g. https://api.deepseek.com/v1)"
+            "description": "Per-request LLM base URL override for Chat Completions-compatible or Responses-compatible providers (e.g. https://api.deepseek.com/v1). Applies only together with `llmApiKey` (bring your own key); sent without `llmApiKey` the request is rejected with 400 `invalid_request`, because the server's own configured LLM would serve it."
           },
           "summaryPrompt": {
             "type": "string",
@@ -1842,6 +1928,10 @@
               "debugExtraction": {
                 "type": "object",
                 "description": "Extraction trace; present only when `debug: true`."
+              },
+              "cached": {
+                "type": "boolean",
+                "description": "True when the page was served from the fetch cache instead of the network (see `maxAge`). Omitted on a fresh fetch."
               }
             }
           }
@@ -2108,13 +2198,23 @@
           },
           "llmApiKey": {
             "type": "string",
-            "description": "BYOK LLM API key."
+            "description": "BYOK LLM API key. Required for `llmProvider` and `llmModel` to apply."
           },
           "llmProvider": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "anthropic",
+              "openai",
+              "deepseek",
+              "azure",
+              "openai-compatible",
+              "openai-responses"
+            ],
+            "description": "Per-request LLM provider override. Applies only together with `llmApiKey` (bring your own key); sent without `llmApiKey` the request is rejected with 400 `invalid_request`, because the server's own configured LLM would serve it. Any value outside the enum is rejected with 400."
           },
           "llmModel": {
-            "type": "string"
+            "type": "string",
+            "description": "Per-request LLM model identifier override. Applies only together with `llmApiKey` (bring your own key); sent without `llmApiKey` the request is rejected with 400 `invalid_request`, because the server's own configured LLM would serve it."
           },
           "basis": {
             "type": "boolean",
@@ -2863,13 +2963,24 @@
             "description": "Refill listed columns even when the row already has a value."
           },
           "llmApiKey": {
-            "type": "string"
+            "type": "string",
+            "description": "BYOK LLM API key. Required for `llmProvider` and `llmModel` to apply."
           },
           "llmProvider": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "anthropic",
+              "openai",
+              "deepseek",
+              "azure",
+              "openai-compatible",
+              "openai-responses"
+            ],
+            "description": "Per-request LLM provider override. Applies only together with `llmApiKey` (bring your own key); sent without `llmApiKey` the request is rejected with 400 `invalid_request`, because the server's own configured LLM would serve it. Any value outside the enum is rejected with 400."
           },
           "llmModel": {
-            "type": "string"
+            "type": "string",
+            "description": "Per-request LLM model identifier override. Applies only together with `llmApiKey` (bring your own key); sent without `llmApiKey` the request is rejected with 400 `invalid_request`, because the server's own configured LLM would serve it."
           }
         }
       },

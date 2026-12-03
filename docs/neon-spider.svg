@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 112 112" role="img" aria-labelledby="title">
+  <title id="title">Neon Spider</title>
+  <rect x="2" y="2" width="108" height="108" rx="22" fill="#101322" stroke="#3ce8ee" stroke-width="2"/>
+  <g fill="none" stroke="#3ce8ee" stroke-opacity=".45" stroke-width="1.5" stroke-linejoin="round">
+    <path d="M56 17 84 28 95 56 84 84 56 95 28 84 17 56 28 28Z M56 31 74 38 81 56 74 74 56 81 38 74 31 56 38 38Z"/>
+    <path d="M56 17v78M17 56h78M28 28l56 56m0-56L28 84"/>
+  </g>
+  <g fill="none" stroke="#ff64c9" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="m50 54-11-8-4-8m15 19-14-3-7-6m20 14-13 1-7 7m21-4-10 7-4 7m26-26 11-8 4-8m-15 19 14-3 7-6M63 62l13 1 7 7m-21-4 10 7 4 7"/>
+    <ellipse cx="56" cy="62" rx="9" ry="13" fill="#101322"/>
+    <circle cx="56" cy="47" r="5" fill="#101322"/>
+  </g>
+</svg>

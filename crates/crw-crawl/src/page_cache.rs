@@ -35,12 +35,17 @@ const MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
 /// Total weighted capacity across all entries.
 const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
-/// A stored fetch, when it was fetched, and how much budget the fetch that
-/// produced it had.
+/// A stored fetch, when it was fetched, how much budget the fetch that
+/// produced it had, and whether the post-extract JS escalation produced it.
 #[derive(Clone)]
 struct CachedPage {
     fetched_at: Instant,
     budget_bucket: u8,
+    /// The body came from the post-extract JS escalation rather than from the
+    /// fetch the request made. Only a request that may escalate can produce
+    /// one, and a request that cannot must never be handed one: it holds a
+    /// rendered DOM, not the page that request would have fetched.
+    escalated: bool,
     result: Arc<FetchResult>,
 }
 
@@ -215,6 +220,29 @@ fn cache() -> &'static Cache<String, CachedPage> {
 /// caller as `metadata.elapsedMs` and replaying the original fetch's seconds on
 /// a millisecond hit would invert the whole point of the feature.
 pub async fn lookup(key: &str, max_age: Duration, reader_bucket: u8) -> Option<FetchResult> {
+    lookup_entry(key, max_age, reader_bucket, true).await
+}
+
+/// [`lookup`], refusing an entry the post-extract JS escalation produced.
+///
+/// For a reader that cannot escalate, looking under the key of a request that
+/// could. The fetch call itself does not depend on `formats`, so an entry that
+/// did not escalate is exactly the fetch this reader would have made; one that
+/// did holds a rendered DOM it would never have received.
+pub async fn lookup_unescalated(
+    key: &str,
+    max_age: Duration,
+    reader_bucket: u8,
+) -> Option<FetchResult> {
+    lookup_entry(key, max_age, reader_bucket, false).await
+}
+
+async fn lookup_entry(
+    key: &str,
+    max_age: Duration,
+    reader_bucket: u8,
+    accept_escalated: bool,
+) -> Option<FetchResult> {
     if max_age.is_zero() {
         return None;
     }
@@ -224,6 +252,9 @@ pub async fn lookup(key: &str, max_age: Duration, reader_bucket: u8) -> Option<F
         return None;
     }
     if entry.budget_bucket < reader_bucket {
+        return None;
+    }
+    if entry.escalated && !accept_escalated {
         return None;
     }
     let mut result = (*entry.result).clone();
@@ -240,9 +271,18 @@ pub async fn lookup(key: &str, max_age: Duration, reader_bucket: u8) -> Option<F
 ///
 /// The caller decides what is worth replaying: this only refuses what it can
 /// see by itself, an empty body and an oversized entry. Everything else (2xx,
-/// not truncated, not deadline-exceeded, not blocked, markdown actually
-/// produced) is checked at the call site, where those facts exist.
-pub async fn store(key: String, result: FetchResult, budget_bucket: u8, fetched_at: Instant) {
+/// not truncated, not deadline-exceeded, not blocked, not a thin shell) is
+/// checked at the call site, where those facts exist.
+///
+/// `escalated` marks a body the post-extract JS escalation produced, which
+/// [`lookup_unescalated`] refuses.
+pub async fn store(
+    key: String,
+    result: FetchResult,
+    budget_bucket: u8,
+    fetched_at: Instant,
+    escalated: bool,
+) {
     if result.html.is_empty() && result.raw_bytes.as_ref().is_none_or(|b| b.is_empty()) {
         return;
     }
@@ -255,6 +295,7 @@ pub async fn store(key: String, result: FetchResult, budget_bucket: u8, fetched_
             CachedPage {
                 fetched_at,
                 budget_bucket,
+                escalated,
                 result: Arc::new(result),
             },
         )
@@ -449,6 +490,7 @@ mod tests {
             fetch_result("<html>hi</html>"),
             4,
             Instant::now(),
+            false,
         )
         .await;
         let got = lookup(&key, DEFAULT_MAX_AGE, 0).await.expect("stored");
@@ -470,6 +512,7 @@ mod tests {
             fetch_result("<html>hi</html>"),
             4,
             Instant::now(),
+            false,
         )
         .await;
         assert!(lookup(&key, Duration::ZERO, 0).await.is_none());
@@ -486,6 +529,7 @@ mod tests {
             fetch_result("<html>hi</html>"),
             4,
             Instant::now(),
+            false,
         )
         .await;
         assert!(lookup(&key, Duration::from_nanos(1), 0).await.is_none());
@@ -495,7 +539,7 @@ mod tests {
     #[tokio::test]
     async fn an_empty_body_is_not_worth_storing() {
         let key = "empty-body-test".to_string();
-        store(key.clone(), fetch_result(""), 4, Instant::now()).await;
+        store(key.clone(), fetch_result(""), 4, Instant::now(), false).await;
         assert!(lookup(&key, DEFAULT_MAX_AGE, 0).await.is_none());
     }
 
@@ -507,6 +551,7 @@ mod tests {
             fetch_result(&"x".repeat(MAX_ENTRY_BYTES + 1)),
             4,
             Instant::now(),
+            false,
         )
         .await;
         assert!(lookup(&key, DEFAULT_MAX_AGE, 0).await.is_none());
@@ -522,10 +567,48 @@ mod tests {
             fetch_result("<html>shell</html>"),
             0,
             Instant::now(),
+            false,
         )
         .await;
         assert!(lookup(&key, DEFAULT_MAX_AGE, 4).await.is_none());
         assert!(lookup(&key, DEFAULT_MAX_AGE, 0).await.is_some());
+    }
+
+    // A markdown request may escalate and a links request may not, so they key
+    // apart. The links request may still look under the markdown key, but an
+    // escalated body there is a rendered DOM it would never have fetched.
+    #[tokio::test]
+    async fn an_escalated_entry_is_only_served_to_a_reader_that_could_escalate() {
+        let escalated = "escalated-entry-test".to_string();
+        store(
+            escalated.clone(),
+            fetch_result("<html>rendered</html>"),
+            4,
+            Instant::now(),
+            true,
+        )
+        .await;
+        assert!(lookup(&escalated, DEFAULT_MAX_AGE, 0).await.is_some());
+        assert!(
+            lookup_unescalated(&escalated, DEFAULT_MAX_AGE, 0)
+                .await
+                .is_none()
+        );
+
+        let plain = "unescalated-entry-test".to_string();
+        store(
+            plain.clone(),
+            fetch_result("<html>source</html>"),
+            4,
+            Instant::now(),
+            false,
+        )
+        .await;
+        assert!(
+            lookup_unescalated(&plain, DEFAULT_MAX_AGE, 0)
+                .await
+                .is_some()
+        );
     }
 
     #[test]
@@ -552,7 +635,7 @@ mod tests {
         let mut r = fetch_result("");
         r.content_type = Some("application/pdf".into());
         r.raw_bytes = Some(vec![7u8; 32]);
-        store(key.clone(), r, 4, Instant::now()).await;
+        store(key.clone(), r, 4, Instant::now(), false).await;
 
         let mut first = lookup(&key, DEFAULT_MAX_AGE, 0).await.expect("stored");
         assert_eq!(first.raw_bytes.take().map(|b| b.len()), Some(32));

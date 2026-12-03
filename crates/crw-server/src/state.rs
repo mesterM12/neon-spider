@@ -304,6 +304,15 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// The known-phishing list URL the server entry points load, or `None`
+    /// when no list is loaded: search is not configured, or
+    /// `search.safety_blocklist_url` is empty. `/v1/capabilities` reports the
+    /// same gate.
+    pub fn blocklist_url(&self) -> Option<&str> {
+        let url = self.config.search.safety_blocklist_url.as_str();
+        (self.searxng.is_some() && !url.is_empty()).then_some(url)
+    }
+
     pub fn new(config: AppConfig) -> CrwResult<Self> {
         // Build the proxy rotator from config (list takes precedence over the
         // single `proxy`). When present, it owns ALL proxy routing (HTTP pool +

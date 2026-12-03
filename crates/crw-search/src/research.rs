@@ -181,12 +181,25 @@ fn norm_arxiv(s: &str) -> String {
 /// Cached GET → JSON with exponential backoff on 429/5xx (2s, 4s, 8s).
 /// `x_api_key` adds the SS `x-api-key` header.
 async fn get_json(url: &str, x_api_key: Option<&str>) -> Option<serde_json::Value> {
-    let inf = infra()?;
+    get_json_detailed(url, x_api_key).await.ok()
+}
+
+/// [`get_json`], but says WHY it failed, so a caller that reports an empty
+/// pool can tell "upstream refused" apart from "upstream had nothing". The
+/// reason never carries the URL (an OpenAlex URL can hold `api_key=`).
+async fn get_json_detailed(
+    url: &str,
+    x_api_key: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let inf = infra().ok_or("HTTP client unavailable")?;
     let ck = format!("{}|{}", x_api_key.unwrap_or(""), url);
     if let Some(hit) = inf.cache.get(&ck).await {
-        return Some(hit);
+        return Ok(hit);
     }
-    let _permit = sem().acquire().await.ok()?;
+    let _permit = sem()
+        .acquire()
+        .await
+        .map_err(|_| "request limiter closed".to_string())?;
     for i in 0..4u32 {
         let mut req = inf.http.get(url);
         if let Some(k) = x_api_key {
@@ -194,22 +207,26 @@ async fn get_json(url: &str, x_api_key: Option<&str>) -> Option<serde_json::Valu
         }
         match req.send().await {
             Ok(r) if r.status().is_success() => {
-                if let Ok(v) = r.json::<serde_json::Value>().await {
-                    inf.cache.insert(ck, v.clone()).await;
-                    return Some(v);
-                }
-                return None;
+                return match r.json::<serde_json::Value>().await {
+                    Ok(v) => {
+                        inf.cache.insert(ck, v.clone()).await;
+                        Ok(v)
+                    }
+                    Err(e) => Err(format!("unreadable response: {}", e.without_url())),
+                };
             }
             Ok(r) if r.status().as_u16() == 429 || r.status().is_server_error() => {
                 if i == 3 {
-                    return None;
+                    return Err(format!("HTTP {} after {} attempts", r.status(), i + 1));
                 }
                 tokio::time::sleep(Duration::from_secs(2u64 << i)).await;
             }
-            _ => return None, // other 4xx / network error -> give up (no point retrying)
+            // other 4xx / network error -> give up (no point retrying)
+            Ok(r) => return Err(format!("HTTP {}", r.status())),
+            Err(e) => return Err(format!("request failed: {}", e.without_url())),
         }
     }
-    None
+    Err("no attempt made".to_string())
 }
 
 /// Reconstruct plaintext from OpenAlex's `abstract_inverted_index`
@@ -484,8 +501,12 @@ async fn ss_snippet_ids(keys: &ResearchKeys<'_>, query: &str) -> Vec<String> {
 /// Merge candidate pools, dedup by [`PaperHit::key`], rank, cap at `k`.
 /// Ranking: search-frequency (how many sources surfaced it) first, then
 /// relevance score, then citation count — coverage-first, matching the harness.
+/// Remaining ties keep first-seen order (pool order, then position in the
+/// pool), so an upstream that already ranks its rows (SS recommendations) keeps
+/// that order instead of the `HashMap`'s arbitrary one.
 pub fn merge_rank(pools: Vec<Vec<PaperHit>>, k: usize) -> Vec<ResearchPaperResult> {
-    let mut by_key: HashMap<String, (PaperHit, u32)> = HashMap::new();
+    let mut by_key: HashMap<String, (PaperHit, u32, usize)> = HashMap::new();
+    let mut next_seen = 0usize;
     for pool in pools {
         // dedup WITHIN a pool first, so an intra-pool duplicate doesn't fake
         // multi-source agreement (frequency = how many SOURCES surfaced it).
@@ -498,7 +519,7 @@ pub fn merge_rank(pools: Vec<Vec<PaperHit>>, k: usize) -> Vec<ResearchPaperResul
             let key = hit.key();
             by_key
                 .entry(key)
-                .and_modify(|(existing, freq)| {
+                .and_modify(|(existing, freq, _)| {
                     *freq += 1;
                     // keep the richest record (prefer one with abstract / work_id)
                     if existing.abstract_.is_none() && hit.abstract_.is_some() {
@@ -513,11 +534,14 @@ pub fn merge_rank(pools: Vec<Vec<PaperHit>>, k: usize) -> Vec<ResearchPaperResul
                     existing.cited_by = existing.cited_by.max(hit.cited_by);
                     existing.score = existing.score.max(hit.score);
                 })
-                .or_insert((hit, 1));
+                .or_insert_with(|| {
+                    next_seen += 1;
+                    (hit, 1, next_seen)
+                });
         }
     }
-    let mut ranked: Vec<(PaperHit, u32)> = by_key.into_values().collect();
-    ranked.sort_by(|(a, fa), (b, fb)| {
+    let mut ranked: Vec<(PaperHit, u32, usize)> = by_key.into_values().collect();
+    ranked.sort_by(|(a, fa, sa), (b, fb, sb)| {
         fb.cmp(fa)
             .then(
                 b.score
@@ -525,11 +549,12 @@ pub fn merge_rank(pools: Vec<Vec<PaperHit>>, k: usize) -> Vec<ResearchPaperResul
                     .unwrap_or(std::cmp::Ordering::Equal),
             )
             .then(b.cited_by.cmp(&a.cited_by))
+            .then(sa.cmp(sb))
     });
     ranked
         .into_iter()
         .take(k)
-        .map(|(h, _)| h.into_result())
+        .map(|(h, _, _)| h.into_result())
         .collect()
 }
 
@@ -877,17 +902,23 @@ pub async fn inspect(keys: &ResearchKeys<'_>, id: &str) -> Option<ResearchPaperM
     openalex_inspect(keys, id).await
 }
 
-/// One SS paper object (`{externalIds, title}`) → a thin [`PaperHit`] (arXiv only).
+/// One SS paper object (`{externalIds, title}`) → a thin [`PaperHit`], keyed by
+/// arXiv id, else DOI. DOI-only rows are kept: the newest citers of a highly
+/// cited paper are mostly journal articles with no arXiv id, and dropping them
+/// emptied the whole first page (1706.03762: 100 of 100 citers had a DOI and
+/// none an arXiv id). Rows with neither id are dropped — nothing could resolve
+/// them again through `/papers/{id}`.
 fn ss_paper_to_hit(p: &serde_json::Value) -> Option<PaperHit> {
-    let arxiv = p
-        .get("externalIds")?
-        .get("ArXiv")?
-        .as_str()
-        .map(norm_arxiv)?;
+    let ext = p.get("externalIds")?;
+    let arxiv = ext.get("ArXiv").and_then(|v| v.as_str()).map(norm_arxiv);
+    let doi = ext.get("DOI").and_then(|v| v.as_str()).map(String::from);
+    if arxiv.is_none() && doi.is_none() {
+        return None;
+    }
     Some(PaperHit {
         work_id: None,
-        arxiv: Some(arxiv),
-        doi: None,
+        arxiv,
+        doi,
         title: p
             .get("title")
             .and_then(|t| t.as_str())
@@ -899,60 +930,135 @@ fn ss_paper_to_hit(p: &serde_json::Value) -> Option<PaperHit> {
     })
 }
 
-/// SS citation-graph expansion → [`PaperHit`]s (with titles, so `/similar`
+/// The citation-graph candidate pool for `/papers/{id}/similar`, unranked, plus
+/// a caller-facing note when the pool is empty or only a first page.
+#[derive(Default)]
+pub struct Related {
+    pub hits: Vec<PaperHit>,
+    pub note: Option<String>,
+}
+
+/// What the SS rows are, for notes ("citers", "references", "recommendations").
+fn mode_noun(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Similar => "recommendations",
+        Mode::Citers => "citers",
+        Mode::References => "references",
+    }
+}
+
+/// One SS response → [`Related`]. `list_key` is the array field (`data` /
+/// `recommendedPapers`), `inner` the per-row paper field (`citingPaper` /
+/// `citedPaper`, `None` when the row IS the paper). The seed paper itself is
+/// filtered out.
+fn ss_rows_to_related(
+    v: &serde_json::Value,
+    list_key: &str,
+    inner: Option<&str>,
+    mode: Mode,
+    arxiv: &str,
+) -> Related {
+    let what = mode_noun(mode);
+    let Some(rows) = v.get(list_key).and_then(|d| d.as_array()) else {
+        return Related {
+            hits: Vec::new(),
+            note: Some(format!(
+                "Semantic Scholar {what} response for arXiv:{arxiv} had no `{list_key}` list"
+            )),
+        };
+    };
+    let hits: Vec<PaperHit> = rows
+        .iter()
+        .filter_map(|row| match inner {
+            Some(f) => ss_paper_to_hit(row.get(f)?),
+            None => ss_paper_to_hit(row),
+        })
+        .filter(|h| h.arxiv.as_deref() != Some(arxiv))
+        .collect();
+    let note = if rows.is_empty() {
+        Some(format!(
+            "Semantic Scholar returned no {what} for arXiv:{arxiv}"
+        ))
+    } else if hits.is_empty() {
+        Some(format!(
+            "Semantic Scholar returned {} {what} for arXiv:{arxiv}, none with an arXiv id or DOI",
+            rows.len()
+        ))
+    } else if v.get("next").is_some_and(|n| !n.is_null()) {
+        Some(format!(
+            "pool is the first page ({} rows) of Semantic Scholar {what} for arXiv:{arxiv}; more exist",
+            rows.len()
+        ))
+    } else {
+        None
+    };
+    Related { hits, note }
+}
+
+/// A failed SS call → a [`Related`] whose note says so, instead of the silent
+/// empty pool this used to be.
+fn ss_failure(mode: Mode, arxiv: &str, err: &str, has_key: bool) -> Related {
+    let mut note = format!(
+        "Semantic Scholar {} lookup for arXiv:{arxiv} failed: {err}",
+        mode_noun(mode)
+    );
+    if !has_key && err.contains("429") {
+        note.push_str(
+            "; the unauthenticated tier is shared and rate-limited — set [search].s2_api_key",
+        );
+    }
+    Related {
+        hits: Vec::new(),
+        note: Some(note),
+    }
+}
+
+/// SS citation-graph expansion → [`Related`] (with titles, so `/similar`
 /// results aren't empty-titled). `ponytail:` no OpenAlex fallback yet — on SS
-/// 429/failure this returns empty; the OpenAlex referenced_works/cites fallback
-/// (research_tools.py `openalex_expand`) is the recall upgrade.
-async fn ss_expand(keys: &ResearchKeys<'_>, arxiv: &str, mode: Mode) -> Vec<PaperHit> {
+/// 429/failure the pool is empty and the note says why; the OpenAlex
+/// referenced_works/cites fallback (research_tools.py `openalex_expand`) is the
+/// recall upgrade.
+async fn ss_expand(keys: &ResearchKeys<'_>, arxiv: &str, mode: Mode) -> Related {
+    let has_key = keys.s2_key.is_some();
     let (path, field) = match mode {
         Mode::References => ("references", "citedPaper"),
         Mode::Citers => ("citations", "citingPaper"),
         Mode::Similar => {
-            let url = format!(
+            // SS's default pool (`from=recent`) only recommends recently
+            // published papers and comes back EMPTY for older, highly cited
+            // ones (1706.03762). Only then widen to `all-cs`, so papers that
+            // already get recommendations keep exactly what they got before.
+            let base = format!(
                 "https://api.semanticscholar.org/recommendations/v1/papers/forpaper/arXiv:{arxiv}?fields=externalIds,title&limit=100"
             );
-            let Some(v) = get_json(&url, keys.s2_key).await else {
-                return Vec::new();
-            };
-            return v
-                .get("recommendedPapers")
-                .and_then(|d| d.as_array())
-                .map(|arr| arr.iter().filter_map(ss_paper_to_hit).collect())
-                .unwrap_or_default();
+            let mut out = Related::default();
+            for url in [base.clone(), format!("{base}&from=all-cs")] {
+                out = match get_json_detailed(&url, keys.s2_key).await {
+                    Ok(v) => ss_rows_to_related(&v, "recommendedPapers", None, mode, arxiv),
+                    Err(e) => return ss_failure(mode, arxiv, &e, has_key),
+                };
+                if !out.hits.is_empty() {
+                    break;
+                }
+            }
+            return out;
         }
     };
     let url = format!(
         "https://api.semanticscholar.org/graph/v1/paper/arXiv:{arxiv}/{path}?fields={field}.externalIds,{field}.title&limit=100"
     );
-    let Some(v) = get_json(&url, keys.s2_key).await else {
-        return Vec::new();
-    };
-    v.get("data")
-        .and_then(|d| d.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|row| ss_paper_to_hit(row.get(field)?))
-                .collect()
-        })
-        .unwrap_or_default()
+    match get_json_detailed(&url, keys.s2_key).await {
+        Ok(v) => ss_rows_to_related(&v, "data", Some(field), mode, arxiv),
+        Err(e) => ss_failure(mode, arxiv, &e, has_key),
+    }
 }
 
-/// `GET /papers/{id}/similar` — citation-graph expansion → ranked results.
+/// `GET /papers/{id}/similar` — citation-graph expansion → the unranked
+/// candidate pool (the route ranks it against the request's `intent`).
 /// `mode` selects references / citers / similar. Accepts an `arxiv:`-prefixed,
 /// bare, or versioned id (normalized).
-pub async fn related(
-    keys: &ResearchKeys<'_>,
-    id: &str,
-    mode: Mode,
-    k: usize,
-) -> Vec<ResearchPaperResult> {
-    let aid = norm_arxiv(id);
-    let hits: Vec<PaperHit> = ss_expand(keys, &aid, mode)
-        .await
-        .into_iter()
-        .filter(|h| h.arxiv.as_deref() != Some(aid.as_str()))
-        .collect();
-    merge_rank(vec![hits], k)
+pub async fn related(keys: &ResearchKeys<'_>, id: &str, mode: Mode) -> Related {
+    ss_expand(keys, &norm_arxiv(id), mode).await
 }
 
 #[cfg(test)]
@@ -1032,8 +1138,20 @@ mod tests {
         assert!(!results.is_empty(), "search returned nothing");
 
         // citation graph (references of the transformer paper)
-        let refs = related(&keys, "1706.03762", Mode::References, 20).await;
-        println!("references: {}", refs.len());
+        let refs = related(&keys, "1706.03762", Mode::References).await;
+        println!("references: {} (note: {:?})", refs.hits.len(), refs.note);
+
+        // B6: a highly cited paper's citers and recommendations must not come
+        // back as a silent empty pool.
+        for mode in [Mode::Citers, Mode::Similar] {
+            let r = related(&keys, "1706.03762", mode).await;
+            println!("{}: {} (note: {:?})", mode_noun(mode), r.hits.len(), r.note);
+            assert!(
+                !r.hits.is_empty() || r.note.is_some(),
+                "{} pool empty with no note",
+                mode_noun(mode)
+            );
+        }
     }
 
     /// The OpenAlex pool was silently empty on 63% of real research traffic:
@@ -1905,6 +2023,132 @@ mod tests {
         assert!(ver_re().is_match("2105.05233V12"));
         assert!(!ver_re().is_match("2105.05233vX"));
         assert!(!ver_re().is_match("2105.05233v12x"));
+    }
+
+    // ── /papers/{id}/similar pool (B6) ──────────────────────────────────────
+
+    #[test]
+    fn ss_paper_to_hit_keeps_doi_only_papers() {
+        // The shape SS returns for the newest citers of 1706.03762: a journal
+        // DOI, no arXiv id. These used to be dropped, emptying the pool.
+        let p = json!({
+            "externalIds": {"DOI": "10.1016/j.eswa.2026.135257", "CorpusId": 1},
+            "title": "IAKT: Interpretability-augmented knowledge tracing"
+        });
+        let h = ss_paper_to_hit(&p).expect("DOI-only paper must be kept");
+        assert_eq!(h.arxiv, None);
+        assert_eq!(h.doi.as_deref(), Some("10.1016/j.eswa.2026.135257"));
+        assert_eq!(h.into_result().primary_id, "doi:10.1016/j.eswa.2026.135257");
+
+        let both = json!({
+            "externalIds": {"ArXiv": "2003.04974", "DOI": "10.48550/arXiv.2003.04974"},
+            "title": "Transformer++"
+        });
+        let h = ss_paper_to_hit(&both).unwrap();
+        assert_eq!(h.into_result().primary_id, "arxiv:2003.04974");
+
+        let neither = json!({"externalIds": {"CorpusId": 7}, "title": "x"});
+        assert!(ss_paper_to_hit(&neither).is_none());
+    }
+
+    #[test]
+    fn ss_citers_page_without_arxiv_ids_still_yields_a_pool() {
+        let v = json!({
+            "offset": 0,
+            "next": 100,
+            "data": [
+                {"citingPaper": {"externalIds": {"DOI": "10.1/a"}, "title": "A"}},
+                {"citingPaper": {"externalIds": {"DOI": "10.1/b"}, "title": "B"}},
+                {"citingPaper": {"externalIds": {"ArXiv": "1706.03762"}, "title": "seed"}}
+            ]
+        });
+        let r = ss_rows_to_related(&v, "data", Some("citingPaper"), Mode::Citers, "1706.03762");
+        let titles: Vec<_> = r.hits.iter().map(|h| h.title.as_str()).collect();
+        assert_eq!(titles, vec!["A", "B"], "seed paper filtered, DOI rows kept");
+        let note = r.note.expect("a first page with more behind it is noted");
+        assert!(note.contains("first page"), "{note}");
+    }
+
+    #[test]
+    fn ss_empty_or_unusable_rows_explain_the_empty_pool() {
+        let empty = json!({"recommendedPapers": []});
+        let r = ss_rows_to_related(&empty, "recommendedPapers", None, Mode::Similar, "1.1");
+        assert!(r.hits.is_empty());
+        assert!(
+            r.note.as_deref().unwrap().contains("no recommendations"),
+            "{:?}",
+            r.note
+        );
+
+        let no_ids = json!({"data": [{"citedPaper": {"externalIds": {}, "title": "x"}}]});
+        let r = ss_rows_to_related(&no_ids, "data", Some("citedPaper"), Mode::References, "1.1");
+        assert!(r.hits.is_empty());
+        assert!(
+            r.note
+                .as_deref()
+                .unwrap()
+                .contains("none with an arXiv id or DOI")
+        );
+
+        let complete =
+            json!({"data": [{"citedPaper": {"externalIds": {"ArXiv": "2.2"}, "title": "y"}}]});
+        let r = ss_rows_to_related(
+            &complete,
+            "data",
+            Some("citedPaper"),
+            Mode::References,
+            "1.1",
+        );
+        assert_eq!(r.hits.len(), 1);
+        assert_eq!(r.note, None, "a complete, non-empty pool needs no note");
+    }
+
+    #[test]
+    fn ss_failure_is_reported_and_points_at_the_key_only_when_useful() {
+        let r = ss_failure(
+            Mode::Citers,
+            "1.1",
+            "HTTP 429 Too Many Requests after 4 attempts",
+            false,
+        );
+        assert!(r.hits.is_empty());
+        let note = r.note.unwrap();
+        assert!(
+            note.contains("citers lookup for arXiv:1.1 failed: HTTP 429"),
+            "{note}"
+        );
+        assert!(note.contains("s2_api_key"), "{note}");
+
+        let keyed = ss_failure(
+            Mode::Citers,
+            "1.1",
+            "HTTP 429 Too Many Requests after 4 attempts",
+            true,
+        );
+        assert!(!keyed.note.unwrap().contains("s2_api_key"));
+        let not_found = ss_failure(Mode::Similar, "1.1", "HTTP 404 Not Found", false);
+        assert!(!not_found.note.unwrap().contains("s2_api_key"));
+    }
+
+    #[test]
+    fn merge_rank_keeps_pool_order_on_ties() {
+        // SS recommendations arrive ranked; with no other signal, merge_rank
+        // must not reshuffle them (it used to, via HashMap iteration order).
+        let pool: Vec<PaperHit> = (0..30)
+            .map(|i| PaperHit {
+                work_id: None,
+                arxiv: Some(format!("2001.{i:05}")),
+                doi: None,
+                title: format!("T{i}"),
+                abstract_: None,
+                cited_by: 0,
+                score: 0.0,
+            })
+            .collect();
+        let out = merge_rank(vec![pool], 30);
+        let got: Vec<_> = out.iter().map(|r| r.title.clone()).collect();
+        let want: Vec<_> = (0..30).map(|i| format!("T{i}")).collect();
+        assert_eq!(got, want);
     }
 }
 
