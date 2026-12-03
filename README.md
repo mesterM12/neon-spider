@@ -14,7 +14,7 @@
   <a href="https://github.com/mesterM12/crw-remote"><img src="https://img.shields.io/badge/client-crw--remote-8b5cf6" alt="Companion client: crw-remote"></a>
 </p>
 
-Neon Spider publishes the server patches used with [`crw-remote`](https://github.com/mesterM12/crw-remote), the companion REST CLI. It starts from fastCRW **v0.50.0** and keeps the upstream `crw` and `crw-server` names and API routes. This is an independently maintained fork, not an official fastCRW distribution. Build the fork from source; upstream packages and Docker images do not contain these patches.
+Neon Spider publishes the server patches used with [`crw-remote`](https://github.com/mesterM12/crw-remote), the companion REST CLI. It starts from fastCRW **v0.50.0** and keeps the upstream `crw` and `crw-server` names and API routes. This is an independently maintained fork, not an official fastCRW distribution. Upstream packages and Docker images do not contain these patches.
 
 ## Contents
 
@@ -51,7 +51,9 @@ These patches do not guarantee consistent browser latency on every site. Page wa
 
 ## Quickstart
 
-Build and run the fork locally with Docker, publishing the service on loopback only:
+The fork publishes a `linux/amd64` server image to [GitHub Container Registry](https://github.com/mesterM12/neon-spider/pkgs/container/neon-spider). The manually dispatched [publish workflow](.github/workflows/publish-neon-spider.yml) tags it `sha-<full-commit-sha>` and records the immutable `ghcr.io/mesterm12/neon-spider@sha256:…` reference in its run summary. Use that digest in deployments. The published image includes `crw-server` with CDP and impersonated HTTP support; it does not bundle the CLI or the external browser services.
+
+To build and run locally instead, publish the service on loopback only:
 
 ```sh
 git clone https://github.com/mesterM12/neon-spider.git
